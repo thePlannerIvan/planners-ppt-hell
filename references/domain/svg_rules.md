@@ -1,27 +1,25 @@
 # SVG 画面的技术规则（SVG Rules v6.0）
 
-模型负责画面判断；本文件规定通用技术契约与自动检查防线，用来防止渲染与排版事故。**两个出口——可编辑 PPT（`slides`）与视频静态画面（`video`）——均读取本文件**；可编辑 PPT 出口的专属转换契约见 `svg_to_ppt_rules.md`。
+模型负责画面判断；本文件是通用 SVG 语法规范与自动化技术防线（`validate_svg_layout.py`）的唯一权威文档。可编辑 PPTX 转换器与 PDF 导出的专属规则见 [转换规则](svg_to_ppt_rules.md)。
 
 ---
 
-## 1. 画幅与路线
+## 1. 画幅与检查
 
-项目画幅保存在 `page_manifest.json.canvas`，由 `canvas_frame.py` 读取和解释；旧项目缺省为 1920×1080。SVG 根尺寸与 viewBox 使用同一画幅，检查与冻结输出读取同一选择。模板原语使用自己的示例坐标，放入项目时适配。
+项目画幅保存在 `page_manifest.json.canvas`，由 `canvas_frame.py` 读取和解释；旧项目缺省为 `1920×1080`。SVG 根尺寸与 `viewBox` 使用同一画幅，检查与冻结输出读取同一选择。模板原语使用自己的示例坐标，放入项目时按画幅适配。本文件不规定页眉、横幅、配色或留白。
 
-技术检查按 route 执行：共同检查保护 SVG 与资产；PPT 专属能力只约束 slides；视频检查元素身份与交接结构。PPT 能力见 [转换规则](svg_to_ppt_rules.md)，视频接口见 [视频路线](../workflow/03_video_route.md)。本文件不规定页眉、横幅、配色或留白。
-
-## 2. 基础表达与 `<style>` / `:root` CSS 变量支持
+## 2. 基础表达、`<style>` / `:root`、`<tspan>` 与 `transform`
 
 - **核心图元**：使用 `rect`、`line`、`circle`、`ellipse`、`polygon`、`polyline`、`path`、`text`、`image`、`linearGradient`、`radialGradient` 及结构化的 `g`。
-- **双出口原生支持 `<style>` 与 `:root` `var(--...)` 设计令牌**：
-  - `slides`（可编辑 PPT）与 `video`（视频静态画面）现在**均原生支持**页内 `<style>` 块与 `:root { --token: value; }` CSS 变量！
-  - 展开逻辑只有一份实现：`scripts/lib/svg_style_inline.py`。`native_svg_to_ppt.py`（转 PPT）、`validate_svg_layout.py`（校验）、`generate_review_html.py`（审阅工作台预览）三处都 import 它，所以同一页在三个地方看到的是同一种效果 —— 工作台预览会展开规则后摘掉 `<style>`，不再拒绝这类页面。页面需要包含所用 token 定义；复杂样式以实际渲染与转换报告为准。
-  - 页面内若引用了未在 `:root` 中定义的 `var(--...)`（且无 fallback），会被检查器以 `UNDEFINED_CSS_VAR` 拦截。
-- **文本与多行排版**：
-  - 优先使用每行独立 `<text>` 或带 `<tspan x="..." dy="...">` 的显式多行段落（转换器会将带正 `dy` 的 `<tspan>` 自动拆分为 PowerPoint 文本框内的独立段落）。
-  - 同一行内需要局部变色/加粗时，使用无 `dy`（或 `dy="0"`）的内联 `<tspan fill="var(--accent-brand)">`。
-- **支持叶子节点与分组的轴对齐 `transform`**：
-  - `<g>` 及叶子节点（`<rect>`、`<text>`、`<path>`、`<circle>`、`<ellipse>`、`<line>`、`<polygon>`、`<polyline>`、`<image>`）均支持轴对齐 `transform="translate(tx, ty) scale(sx, sy)"`，转换器与校验器共用同一套矩阵累乘模型。
+- **原生支持 `<style>` 与 `:root` `var(--...)` 设计令牌**：
+  - 页内支持 `<style>` 块与 `:root { --token: value; }` CSS 变量，以及 `.class` / `#id` / `tag` 规则。
+  - 样式展开只有一份实现：`scripts/lib/svg_style_inline.py`。`workbench_store.py`（`get` 输出 `inline_svg`）、`validate_svg_layout.py`、`native_svg_to_ppt.py` 及 `ppt_pipeline.py`（PDF 导出）共同调用它，确保编辑、校验、工作台预览与导出渲染完全同源。
+  - 页面引用未在 `:root` 定义的 `var(--...)`（即使写了 fallback），仍会被 `UNDEFINED_CSS_VAR` 拦截。
+- **文本与多行 `<tspan>`**：
+  - 多行段落优先使用带正值 `dy` 的 `<tspan x="..." dy="...">`（或每行独立 `<text>`）；工作台原地换行编辑与 PPTX 转换器均识别该结构并按行安全增减节点。
+  - 同行内局部变色或加粗使用无 `dy`（或 `dy="0"`）的内联 `<tspan>`。
+- **轴对齐 `transform`**：
+  - `<g>` 及叶子节点（`rect`、`text`、`path`、`circle`、`ellipse`、`line`、`polygon`、`polyline`、`image`）均支持轴对齐 `transform="translate(tx, ty) scale(sx, sy)"`，校验器与转换器共用同一矩阵累乘模型。
 
 ---
 
@@ -40,24 +38,26 @@
 </g>
 ```
 
-- 必须引用项目内真实存在的图片文件；完整显示用 `meet`，裁切铺满用 `slice`，**严禁使用 `none` 非等比拉伸**（会被 `IMAGE_STRETCHED` 拦截）。
-- **卫生铁律**：一旦贴入真实 `<image>`，必须移除对应的 `<g data-slot="image-placeholder" class="slot-hint-removable">`，严禁在真照片底下残留 `[图片占位]` 文字。
+- 必须引用项目内真实存在的图片文件；完整显示用 `xMidYMid meet`，裁切铺满用 `xMidYMid slice`，**严禁使用 `none` 非等比拉伸**（会被 `IMAGE_STRETCHED` 拦截）。
+- **卫生铁律**：一旦贴入真实 `<image>`，必须移除对应的 `<g data-slot="image-placeholder" class="slot-hint-removable">`，严禁在真照片底下残留占位文字。
 
 ---
 
 ## 4. 自动化检查防线（`validate_svg_layout.py` v6.0）
 
-`validate_svg_layout.py` 与 `native_svg_to_ppt.py` **共用完全相同的坐标变换、`<style>` 展开与多行 `<tspan dy>` 文本框估算模型**，在 `check` 与 `export` 阶段自动拦截以下硬缺陷：
+`validate_svg_layout.py` 与 `native_svg_to_ppt.py` **共用坐标变换、`<style>` 展开与多行 `<tspan dy>` 文本框估算模型**，在 `check` 与 `export` 阶段自动拦截以下缺陷：
 
-1. **`LINE_CROSSES_TEXT`（error，横线/分割线切字拦截）**：
-   - 检测水平/垂直 `<line>` 或细长分割线 `<rect>`（厚 ≤ 6px、长 ≥ 60px）是否横穿任何 `<text>`（含多行 `<tspan dy>`）的包围盒内部。分割线必须严格走在容器或段落之间的留白通道内。
-2. **`EMOJI_IN_SLIDE_TEXT`（error，幻灯片禁用系统 Emoji）**：
-   - 拦截 `<text>` 中混入的 `🛡️💧🎯⚠️🔥` 等系统位图 Emoji。图标一律用原生 SVG 几何图形或等宽数字编号替代。
-3. **`TEXT_OVERFLOWS_CONTAINER`（warning，胶囊/卡片文字溢出预警）**：
-   - 当单行 `<text>` 位于胶囊标签或卡片 `<rect>` 内部，但估算字宽超出容器可用宽度时报警，防止转入 PowerPoint 后末字自动折行掉出胶囊。
-4. **`TEXT_OVERLAP` / `OUT_OF_BOUNDS` / `TEXT_OUT_OF_BOUNDS`（error，文字重叠与出画布拦截）**：
+1. **`LINE_CROSSES_TEXT`（error，分割线与手绘下划线切字拦截）**：
+   - 检测水平/垂直 `<line>` 或细长分割线 `<rect>` 是否横穿 `<text>`（含多行 `<tspan dy>`）包围盒内部，**并专门识别紧贴或穿插 `<text>` 底缘/基线区的手绘强调下划线**。禁止用独立 `<line>` 或细 `<rect>` 手估坐标画下划线（易切字），请改用字重、底色标牌或 `<tspan>` 高亮；分割线须走在留白通道内。
+2. **`LOW_CONTRAST_YELLOW_ON_LIGHT`（warning，亮底淡黄低对比预警）**：
+   - 当 `<text>`、细长色条 `<rect>` 或细描边图形位于高亮度背景底板（`bg luma > 0.78`）之上且前景色属于高亮度淡黄系时发出预警，提示改用深色前景或垫深色底牌。
+3. **`TEXT_OVERFLOWS_CONTAINER`（warning，含 `PingFang SC` +10% 实测宽度校准）**：
+   - 估算 `<text>` 在胶囊标签或卡片 `<rect>` 内的可用宽度；对主字体为 `PingFang SC` / 苹方等中文混排的字符宽度乘以 `1.10` 实测宽系数，防止本地估算未超而渲染后贴边或越界溢出。
+4. **`EMOJI_IN_SLIDE_TEXT`（error，禁用系统 Emoji）**：
+   - 拦截 `<text>` 中混入的系统位图 Emoji，图标统一用原生 SVG 几何图形或等宽数字编号替代。
+5. **`TEXT_OVERLAP` / `OUT_OF_BOUNDS` / `TEXT_OUT_OF_BOUNDS`（error，文字重叠与出画布拦截）**：
    - 精确计入叶子节点 `transform`、`dominant-baseline` 与多行 `<tspan dy>` 高度，拦截同层文字互相踩踏或元素超出当前画布。
-5. **图片与样式完整性（`MISSING_IMAGE` / `IMAGE_STRETCHED` / `UNDEFINED_CSS_VAR` / `INVALID_FONT_WEIGHT`）**：
-   - 拦截缺失图片、拉伸变形、未定义 CSS 变量与非法属性。
+6. **图片与样式完整性（`MISSING_IMAGE` / `IMAGE_STRETCHED` / `UNDEFINED_CSS_VAR` / `INVALID_FONT_WEIGHT`）**：
+   - 拦截缺失图片、拉伸变形、未定义 CSS 变量与非法字重属性。
 
 > **技术报告零报错 ≠ 页面已经好看**。检查后查看当前页面 PNG，按 [页面构图力学](page_composition.md) 记录实际发现。

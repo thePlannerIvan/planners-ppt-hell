@@ -8,9 +8,9 @@ Regression suite for the PPT (slides) route upgrades:
 2. `validate_svg_layout.py` + `project_state.py` (v6.0) — 3 new hard guards (`LINE_CROSSES_TEXT`,
    `EMOJI_IN_SLIDE_TEXT`, `TEXT_OVERFLOWS_CONTAINER`) + `design_observations` leaf transform / rect bounds.
 3. Multimodal 4-Piece Template Packs (`agency-social-proposal`, `consulting-product-strategy`,
-   `extract_template_pack.py`, `template_library.py` v2 + v1 compatibility).
-4. Simplified PPT-Style Visual Review Workbench (`review.html`, `generate_review_html.py`, `review_feedback.py`
-   with `data-review-id` injection and deterministic `svg_edits` write-back on `consume(root)`).
+   `extract_template_pack.py`, `template_library.py` v2).
+4. PPT Visual Review Workbench (`assets/review/shell.html`, `generate_review_html.py`, `workbench_store.py`
+   with `data-review-id` / `data-workbench-id` tracking and deterministic `svg_edits` persistence).
 """
 
 import json
@@ -35,8 +35,6 @@ import validate_svg_layout as val  # noqa: E402
 import project_state as ps  # noqa: E402
 from template_library import LIBRARY_ROOT, apply_template, list_templates, validate_pack_dir  # noqa: E402
 import test_v5 as fixtures  # noqa: E402
-from ppt_pipeline import make_review, next_action, unresolved  # noqa: E402
-from review_feedback import consume  # noqa: E402
 import workbench_store as store  # noqa: E402
 
 
@@ -110,7 +108,7 @@ class ConverterAndValidatorUpgradeTests(unittest.TestCase):
             pptx_path = Path(tmp) / "out.pptx"
             svg_path.write_text(TORTURE_SVG, encoding="utf-8")
 
-            res = val.validate_file(svg_path, route="slides")
+            res = val.validate_file(svg_path)
             errors = [i for i in res["issues"] if i["severity"] == "error"]
             warnings = [i for i in res["issues"] if i["severity"] == "warning"]
             self.assertEqual(errors, [], f"Unexpected errors on TORTURE_SVG: {errors}")
@@ -181,11 +179,83 @@ class ConverterAndValidatorUpgradeTests(unittest.TestCase):
                 '</svg>',
                 encoding="utf-8",
             )
-            res = val.validate_file(p, route="slides")
+            res = val.validate_file(p)
             codes = {i["code"]: i["severity"] for i in res["issues"]}
             self.assertEqual(codes.get("EMOJI_IN_SLIDE_TEXT"), "error")
             self.assertEqual(codes.get("LINE_CROSSES_TEXT"), "error")
             self.assertEqual(codes.get("TEXT_OVERFLOWS_CONTAINER"), "warning")
+
+    def test_validator_flags_low_contrast_yellow_on_light_but_allows_dark_card_and_thick_brush(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "yellow_bad.svg"
+            bad.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">'
+                '<style>:root { --neon: #E2F827; --light-bg: #F4F5F7; }</style>'
+                '<rect x="0" y="0" width="1920" height="1080" fill="var(--light-bg)"/>'
+                '<text id="y_txt" x="120" y="160" font-size="28" font-family="PingFang SC" fill="var(--neon)">淡黄主标题几乎看不见</text>'
+                '<line id="y_line" x1="120" y1="260" x2="620" y2="260" stroke="#FDE047" stroke-width="2"/>'
+                '<rect id="y_thin" x="120" y="340" width="320" height="3" fill="#FACC15"/>'
+                '<rect x="120" y="420" width="260" height="44" rx="22" fill="#111111"/>'
+                '<text id="dark_ok" x="250" y="448" text-anchor="middle" font-size="18" font-family="PingFang SC" fill="#E2F827">深底牌亮黄合规</text>'
+                '<path d="M 800 200 L 1100 200" fill="none" stroke="#E2F827" stroke-width="40"/>'
+                '<text id="ink_ok" x="120" y="560" font-size="24" font-family="PingFang SC" fill="#111111">深黑正文合规</text>'
+                '</svg>',
+                encoding="utf-8",
+            )
+            res = val.validate_file(bad)
+            yellow_issues = [i for i in res["issues"] if i["code"] == "LOW_CONTRAST_YELLOW_ON_LIGHT"]
+            targets = {i.get("target") for i in yellow_issues}
+            self.assertEqual(len(yellow_issues), 3, yellow_issues)
+            self.assertIn("text_1", targets)
+            self.assertNotIn("text_2", targets)
+            self.assertNotIn("text_3", targets)
+            self.assertTrue(all(i.get("hint") for i in yellow_issues))
+
+    def test_validator_pingfang_width_calibration_catches_pill_and_right_edge_overflow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "pingfang_overflow.svg"
+            p.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">'
+                '<style>:root { --font-main: "PingFang SC", sans-serif; }</style>'
+                '<rect x="0" y="0" width="1920" height="1080" fill="#FFFFFF"/>'
+                '<rect x="100" y="100" width="196" height="40" rx="20" fill="#111111"/>'
+                '<text x="198" y="126" text-anchor="middle" font-size="20" font-family="var(--font-main)" fill="#FFFFFF">'
+                '品牌战略核心词组测试</text>'
+                '<rect x="100" y="200" width="180" height="40" rx="20" fill="#111111"/>'
+                '<text x="190" y="226" text-anchor="middle" font-size="20" font-family="Arial" fill="#FFFFFF">'
+                'Brand Strategy!</text>'
+                '<text x="1748" y="320" font-size="20" font-family="PingFang SC" fill="#111111">九个中文字贴近边界</text>'
+                '</svg>',
+                encoding="utf-8",
+            )
+            res = val.validate_file(p)
+            overflow = [i for i in res["issues"] if i["code"] == "TEXT_OVERFLOWS_CONTAINER"]
+            oob = [i for i in res["issues"] if i["code"] == "TEXT_OUTSIDE_CANVAS"]
+            self.assertEqual([i["target"] for i in overflow], ["text_1"], overflow)
+            self.assertEqual([i["target"] for i in oob], ["text_3"], oob)
+
+    def test_validator_catches_underline_hugging_or_cutting_baseline_zone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "underline_bad.svg"
+            p.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">'
+                '<rect x="0" y="0" width="1920" height="1080" fill="#FFFFFF"/>'
+                '<text id="t1" x="120" y="200" font-size="28" font-family="PingFang SC" fill="#111111">品牌建设</text>'
+                '<line x1="120" y1="204" x2="155" y2="204" stroke="#E60012" stroke-width="3"/>'
+                '<text id="t2" x="120" y="340" font-size="28" font-family="PingFang SC" fill="#111111">核心主张</text>'
+                '<rect x="120" y="344" width="90" height="5" fill="#E60012"/>'
+                '<text id="t3" x="120" y="480" font-size="28" font-family="PingFang SC" fill="#111111">紧贴基线横线</text>'
+                '<line x1="120" y1="489" x2="260" y2="489" stroke="#111111" stroke-width="2"/>'
+                '<text id="t4" x="120" y="640" font-size="28" font-family="PingFang SC" fill="#111111">合规留白分割线</text>'
+                '<line x1="120" y1="670" x2="600" y2="670" stroke="#CBD5E1" stroke-width="2"/>'
+                '</svg>',
+                encoding="utf-8",
+            )
+            res = val.validate_file(p)
+            cuts = [i for i in res["issues"] if i["code"] == "LINE_CROSSES_TEXT"]
+            targets = [i["target"] for i in cuts]
+            self.assertEqual(targets, ["text_1", "text_2", "text_3"], cuts)
+            self.assertTrue(all(i["severity"] == "error" for i in cuts))
 
     def test_design_observations_leaf_transforms_and_rect_bounds(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,7 +281,7 @@ class MultimodalTemplatePackTests(unittest.TestCase):
             self.assertTrue(v["valid"], f"{pack_id} failed validation: {v['issues']}")
             self.assertEqual(v["primitive_count"], 6)
             for svg_path in sorted((pack_dir / "primitives").glob("*.svg")):
-                res = val.validate_file(svg_path, route="slides")
+                res = val.validate_file(svg_path)
                 errors = [i for i in res["issues"] if i["severity"] == "error"]
                 warnings = [i for i in res["issues"] if i["severity"] == "warning"]
                 self.assertEqual(errors, [], f"{pack_id}/{svg_path.name} errors: {errors}")
@@ -259,11 +329,6 @@ class ReviewWorkbenchInlineEditsTests(unittest.TestCase):
             self.assertNotIn("#E2E8F0", alpha_svg, "Deleted rect 0.1 must be removed from alpha.svg")
             self.assertIn("Direct Title", alpha_svg)
             self.assertIn('font-size="52"', alpha_svg)
-            raw = {'pages': {'alpha': {'svg_edits': [{'review_id': rect_id, 'deleted': True}]}}}
-            ps.write(root / ps.REVIEW / 'feedback.json', raw)
-            intake = consume(root)
-            self.assertEqual(intake['raw_pending'], raw)
-            self.assertEqual(intake['svg_edits_applied'], [])
             self.assertEqual(store.get_page(root, 'alpha')['svg'], alpha_svg)
         finally:
             fixture.tearDown()

@@ -4,6 +4,17 @@
 
 看每一条时问三件事：**边界怎么变了**、**哪些 module 被牵动**、**删掉了什么**。
 
+## 2026-11-29 · v6 架构收口：单一 PPT 路线、服务端 `inline_svg`、确定性防线、模块化工作台与 `Selection`/`Annotation` 重构
+
+| 做了什么 | 为什么 | 影响了哪些 module | 删了什么 |
+|---|---|---|---|
+| 收敛为单一 PPT 路线（`ADR-0006`），彻底移除 Video 路线、`visual-plan.json` 5.0 适配、旧 JSON `bypage-production/1` 导入口、v1 `fidelity` 模板锁层及唯一残留旧包、已退役 `ppt_pipeline` 状态机命令与 `render_revision.py` 自动保存后台渲染 | 清除双路线分叉与双套状态校验回退（如 `review_current` 误检 `inspected`），降低维护包袱 | `scripts/init_svg_project.py`、`scripts/orchestrate/ppt_pipeline.py`、`scripts/validate_svg_layout.py`、`scripts/project_state.py`、`scripts/workbench_store.py`、`assets/template_library/` | 视频路线契约/适配器/文档、`v1 fidelity` 锁层与旧包、`next`/`inspect`/`ack-human-edit` 等退役命令、`render_revision.py`、`review_feedback.py` |
+| 对齐 Planner's Desk v3（新增 `review-backend.json` 声明 `review-backend/1` / `svg-workbench/1`）；`init_svg_project.py` 接入 `planners-fact-check` 统一交付门禁并校验 `by-page.assets.json` 与 `fact-audit.json` | 补齐上游 `planners-doc/2` 资产与事实门禁，兼容公共审阅底座声明式后端发现 | `review-backend.json`、`scripts/init_svg_project.py`、`references/workflow/02_content_stage.md` | 初始化脚本自建的半套手工核查逻辑与输出中的 PPTX 交付暗示 |
+| 升级 Store：`get` 统一返回经 `svg_style_inline.py` 展开与 ID 隔离的 `inline_svg`；`apply_edits` 支持多行 `<tspan>` 行数组增减与 `kind: "image"` 画布即时换图/冻结；修复 `sync_human_copy` 原地替换；新增参数化 CLI 子命令（`state`/`get`/`checkout`/`save`/`add-page`/`delete-page`/`resolve`） | 根治热同步/历史预览遇到 `<style>` 白屏、多行换行压扁与基线末尾膨胀，降低模型调用出错率 | `scripts/workbench_store.py`、`scripts/lib/svg_style_inline.py`、`scripts/lib/svg_inline_view.py`、`references/contracts/project_contract.md` | 客户端重复校验/拒收 `<style>` 路径、`sync_human_copy` 末尾追加逻辑 |
+| 升级 `copy_audit.py` 为双向核对（`COPY_NOT_IN_BASELINE` + `COPY_MISSING_FROM_SVG`）；`validate_svg_layout.py` 新增 `LOW_CONTRAST_YELLOW_ON_LIGHT`、`PingFang SC` `+10%` 字宽校准与手绘下划线切字检测；`export` 新增 `--format pptx\|pdf\|both`（Chromium 零字体替换矢量 PDF） | 在看图前机械拦截高频漏段、淡黄低对比、苹方溢出与下划线切字缺陷，并提供免办公软件转存的高保真 PDF 出口 | `scripts/copy_audit.py`、`scripts/validate_svg_layout.py`、`scripts/orchestrate/ppt_pipeline.py`、`scripts/project_state.py` | `review_current` 对已退役 `inspected` 的强制门槛、`check` 中未使用的联系表 |
+| 前端按「共享底座 + 按面装配」拆分（`ADR-0007`）：`assets/review/` 拆出 `shell.html`、`ui-base.css`、`workbench.css`、`icons.js` 与 `core/`、`slides/`、`template/` 模块，由 `review_html_builder.py` 拼装并纳入 `template_fingerprint()`；根治 6 项引擎故障并重构 `Selection`/`Annotation`、纯 Icon 浮动条、画布换图、右栏减噪、可读历史、双宿主对等及单屏 `template-select` / 可批注 `template-review` | 解决 3000+ 行单文件耦合导致的无限重挂载清选区、3.5 秒 Python 轮询风暴等现网故障，并打通画布直改与多面复用 | `assets/review/`、`scripts/lib/review_html_builder.py`、`scripts/generate_review_html.py`、`scripts/generate_template_select_html.py`、`scripts/generate_template_review_html.py`、`scripts/review_surface.py` | 原单体 `assets/review/review.html`、9 个死函数、僵尸 DOM、3.5 秒盲轮询与默认展开的 18 控件图片墙 |
+| 按 `writing-for-agents` 重写 `SKILL.md` 与 `references/`、清理跨技能路径告警、刷新 `evals/evals.json` | 前置自然触发词、按需披露导出分支、消除重复描述与否定禁令，确保单一真相源 | `SKILL.md`、`README.md`、`GOTCHAS.md`、`GLOSSARY.md`、`docs/adr/0006..0007`、`references/`、`evals/evals.json` | `SKILL.md` 末尾导出段落与否定禁令、多文档重复的 Store/SVG 规则、退役 eval 断言 |
+
 ## 2026-11-21 · 第二轮架构收敛：页面构图力学合一、剥离视频判据、清理冗余脚本与补齐旗舰 `layouts.json`
 
 | 做了什么 | 为什么 | 影响了哪些 module | 删了什么 |

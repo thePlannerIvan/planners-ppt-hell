@@ -17,7 +17,6 @@ sys.path.insert(0,str(SCRIPTS/'orchestrate'))
 sys.path.insert(0,str(SCRIPTS/'template'))
 import ppt_pipeline as pipeline
 import project_state as ps
-import review_feedback
 import template_feedback
 import template_library
 import workbench_store as store
@@ -78,38 +77,20 @@ class WorkbenchPipelineTests(unittest.TestCase):
         Image.new('RGB',(192,108),'white').save(directory/(source.stem+'.png'))
         return ''
 
-    def test_pending_tasks_route_to_checkout_without_legacy_consumption(self):
-        task=self.feedback()
-        raw={'pages':{'alpha':{'svg_edits':[{'review_id':'0.1','text':'Wrong'}]}}}
-        ps.write(self.root/ps.REVIEW/'feedback.json',raw)
-        before=(self.root/ps.SVG/'alpha.svg').read_bytes()
-        action=pipeline.next_action(self.root)
-        self.assertEqual(action['state'],'WORKBENCH')
-        self.assertEqual(action['feedback'][0]['task_id'],task)
-        self.assertIn('checkout',action['instruction'])
-        self.assertEqual(action['legacy_feedback_recovery']['raw_pending'],raw)
-        self.assertEqual(ps.read(self.root/ps.REVIEW/'feedback.json'),raw)
-        self.assertEqual((self.root/ps.SVG/'alpha.svg').read_bytes(),before)
-
-    def test_legacy_apply_disabled_even_if_called_directly(self):
-        with self.assertRaisesRegex(ValueError,'Legacy tree-index'):
-            review_feedback.apply_pending_svg_edits(self.root,{'pages':{}})
-
-    def test_empty_page_next_uses_candidate_not_compat_overwrite(self):
-        other=Path(self.tmp.name)/'empty'
-        shutil.copytree(self.root/ps.PROJECT,other/ps.PROJECT)
-        ps.write(other/ps.CONTENT,ps.read(self.root/ps.CONTENT))
-        action=pipeline.next_action(other)
-        self.assertEqual(action['state'],'WORKBENCH')
-        self.assertIn('checkout',action['instruction'])
-        self.assertIn('base_revision',action['instruction'])
+    def test_retired_pipeline_subcommands_are_rejected(self):
+        for cmd in ('next', 'inspect', 'export-inspect', 'ack-human-edit', 'frames', 'resolve', 'template'):
+            with self.subTest(cmd=cmd):
+                res = subprocess.run(
+                    [sys.executable, str(SCRIPTS / 'orchestrate/ppt_pipeline.py'), str(self.root), cmd],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(res.returncode, 0)
 
     def test_external_compat_change_is_reported_not_imported(self):
         revision=store.get_page(self.root,'alpha')['revision']
         (self.root/ps.SVG/'alpha.svg').write_text(svg('External'))
-        action=pipeline.next_action(self.root)
-        self.assertEqual(action['state'],'WORKBENCH')
-        self.assertIn('outside workbench',action['error'])
+        with self.assertRaisesRegex(store.StoreError, 'outside workbench'):
+            store.ensure(self.root)
         self.assertEqual(ps.read(self.root/ps.WORKBENCH/'head.json')['pages']['alpha']['revision'],revision)
 
     def test_saved_notes_invalidate_page_version(self):
@@ -130,10 +111,12 @@ class WorkbenchPipelineTests(unittest.TestCase):
 
     def test_resolve_binds_saved_revision(self):
         task=self.feedback();result=self.save()
-        receipt=pipeline.resolve(self.root,task,'Changed headline',result['revision'],'resolve_one')
+        receipt=store.commit(self.root,{'op':'resolve','operation_id':'resolve_one','task_id':task,
+                                        'results':{'alpha':result['revision']},'note':'Changed headline'})
         self.assertTrue(receipt['ok'],receipt)
         self.assertEqual(store.state(self.root)['tasks'][task]['results'],{'alpha':result['revision']})
-        self.assertEqual(pipeline.unresolved(self.root),[])
+        pending=[t for t in store.state(self.root)['tasks'].values() if t.get('status')=='pending']
+        self.assertEqual(pending,[])
 
     def test_export_without_approval_and_pending_feedback_uses_frozen_order(self):
         task=self.feedback();head=store.state(self.root)
@@ -272,18 +255,6 @@ class WorkbenchPipelineTests(unittest.TestCase):
                     pipeline.export(self.root,snapshot_path=frozen['path'])
                 self.assertEqual(ps.sha(record['output_path']),record['pptx_sha256'])
 
-    def test_export_inspect_explicit_job_survives_latest_alias_replacement(self):
-        frozen=store.snapshot(self.root);old=pipeline.export(self.root,snapshot_path=frozen['path'])
-        self.save(text='Later');new=pipeline.export(self.root)
-        previews=[]
-        for key in ('alpha','omega'):
-            path=self.root/(key+'.png');Image.new('RGB',(192,108),'white').save(path)
-            previews.append(path.name)
-        result=pipeline.export_inspect(self.root,'Synthetic protocol fixture',previews,snapshot_path=frozen['path'])
-        self.assertEqual(result['snapshot_id'],old['snapshot_id'])
-        self.assertEqual(ps.read(self.root/ps.PROJECT/'export.json')['snapshot_id'],new['snapshot_id'])
-        self.assertEqual(ps.sha(old['output_path']),old['pptx_sha256'])
-
     def test_converter_help_and_direct_use_need_no_approval_environment(self):
         import os
         env=dict(os.environ);env.pop('SMART_SVG_EXPORT_APPROVED_BY_PIPELINE',None)
@@ -296,32 +267,6 @@ class WorkbenchPipelineTests(unittest.TestCase):
                     capture_output=True,text=True,env=env)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertTrue(output.is_file())
-
-    def test_export_inspection_is_bound_to_output_not_live_pages(self):
-        pipeline.export(self.root);self.save(text='Later')
-        previews=[]
-        for key in ('alpha','omega'):
-            path=self.root/(key+'.png');Image.new('RGB',(192,108),'white').save(path)
-            previews.append(str(path.relative_to(self.root)))
-        result=pipeline.export_inspect(self.root,'Synthetic protocol fixture',previews)
-        self.assertEqual(result['visual_verification'],'inspected')
-        self.assertNotEqual(pipeline.next_action(self.root)['state'],'COMPLETE')
-
-    def test_video_export_is_snapshot_without_review(self):
-        # Change route before initializing a distinct store.
-        other=Path(self.tmp.name)/'video'
-        shutil.copytree(self.root,other,ignore=shutil.ignore_patterns('06_workbench'))
-        script=other/'script.md';script.write_text('Original narration\n')
-        plan=other/'visual-plan.json'
-        ps.write(plan,{'contract_version':'5.0','script_hash':ps.sha(script),'screens':[]})
-        m=ps.manifest(other);m['route']='video'
-        m['visual_contract']={'path':str(plan.resolve()),'sha256':ps.sha(plan),
-                              'script_hash':ps.sha(script),'contract_version':'5.0'}
-        ps.write(other/ps.PROJECT/'page_manifest.json',m)
-        result=pipeline.export(other)
-        self.assertEqual(result['route'],'video')
-        self.assertEqual(ps.read(result['snapshot_path'])['route'],'video')
-        self.assertFalse((other/'final_deck.pptx').exists())
 
     def test_missing_image_save_or_export_is_technical_error(self):
         checked=store.commit(self.root,self.command(op='checkout',page_key='alpha'))
@@ -339,7 +284,7 @@ class WorkbenchPipelineTests(unittest.TestCase):
         self.assertTrue(result['ok'],result)
         with self.assertRaises(ValueError): pipeline.export(self.root)
 
-    def test_render_revision_temp_then_record_with_renderer_digest(self):
+    def test_check_render_records_renderer_digest(self):
         with patch.object(pipeline,'run',side_effect=self.fake_render):
             result=pipeline.check(self.root,['alpha'])
         self.assertEqual(result['pages'][0]['status'],'pass',result)
@@ -376,6 +321,109 @@ class WorkbenchPipelineTests(unittest.TestCase):
         with Image.open(self.root/ps.PNG/'alpha.png') as image:
             self.assertEqual(image.getpixel((0,0)),(255,0,0))
         self.assertTrue((self.root/ps.WORKBENCH/'renders'/previous/'page.png').is_file())
+
+    def test_check_and_renderer_do_not_generate_contact_sheet(self):
+        import render_svg_png
+        self.assertFalse(hasattr(render_svg_png, 'make_contact_sheet'))
+        with patch.object(pipeline, 'run', side_effect=self.fake_render):
+            result = pipeline.check(self.root, ['alpha', 'omega'])
+        self.assertEqual([p['status'] for p in result['pages']], ['pass', 'pass'])
+        self.assertFalse((self.root / '_internal/03_png_preview/full_deck_contact_sheet.png').exists())
+
+    def test_export_format_pdf_and_both_with_real_chromium_and_fitz(self):
+        import os
+        import fitz
+
+        Image.new('RGB', (160, 90), '#0052D9').save(self.root / 'photo.png')
+        styled_svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">'
+            '<defs><linearGradient id="g1" x1="0%" y1="0%" x2="100%" y2="0%">'
+            '<stop offset="0%" stop-color="#0F172A"/><stop offset="100%" stop-color="#1E293B"/>'
+            '</linearGradient></defs>'
+            '<style>:root { --ink: #FFFFFF; --accent: #38BDF8; } '
+            '.title { fill: var(--ink); font-family: "PingFang SC", Arial; font-size: 48px; font-weight: 700; }</style>'
+            '<rect width="1920" height="1080" fill="url(#g1)"/>'
+            '<text class="title" x="120" y="180">VECTOR PDF EXPORT 测试标题</text>'
+            '<image href="photo.png" x="120" y="260" width="320" height="180" preserveAspectRatio="xMidYMid slice"/>'
+            '</svg>'
+        )
+        checked = store.commit(self.root, self.command(op='checkout', page_key='alpha'))
+        candidate = Path(checked['candidate'])
+        href = os.path.relpath(self.root / 'photo.png', candidate.parent)
+        candidate.write_text(styled_svg.replace('href="photo.png"', f'href="{href}"'), encoding='utf-8')
+        saved = store.commit(self.root, self.command(
+            op='save', author='model', page_key='alpha', candidate=str(candidate), base_revision=checked['base_revision']
+        ))
+        self.assertTrue(saved['ok'], saved)
+
+        frozen = store.snapshot(self.root, purpose='slides')
+        pdf_res = subprocess.run(
+            [sys.executable, str(SCRIPTS / 'orchestrate/ppt_pipeline.py'),
+             str(self.root), 'export', '--snapshot', frozen['path'], '--format', 'pdf'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(pdf_res.returncode, 0, pdf_res.stderr or pdf_res.stdout)
+        rec_pdf = json.loads(pdf_res.stdout)
+        job = self.root.resolve() / pipeline.OUTPUT / frozen['snapshot_id']
+        pdf_target = job / 'final_deck.pdf'
+        self.assertEqual(Path(rec_pdf['pdf_output_path']), pdf_target)
+        self.assertTrue(pdf_target.is_file())
+        self.assertTrue((self.root / 'final_deck.pdf').is_file())
+        self.assertFalse((self.root / 'final_deck.pptx').exists())
+        self.assertTrue(pdf_target.read_bytes().startswith(b'%PDF-'))
+        self.assertEqual(ps.sha(pdf_target), rec_pdf['pdf_sha256'])
+        self.assertEqual(ps.sha(self.root / 'final_deck.pdf'), rec_pdf['pdf_sha256'])
+        with fitz.open(pdf_target) as doc:
+            self.assertEqual(doc.page_count, 2)
+            rect = doc[0].rect
+            self.assertAlmostEqual(rect.width / rect.height, 16.0 / 9.0, places=2)
+            self.assertIn('VECTOR PDF EXPORT', doc[0].get_text())
+
+        # Cached PDF hit avoids re-running Chromium
+        with patch.object(pipeline, 'run', side_effect=AssertionError('Must use cached PDF output')):
+            cached_pdf = pipeline.export(self.root, snapshot_path=frozen['path'], fmt='pdf')
+        self.assertEqual(cached_pdf['pdf_sha256'], rec_pdf['pdf_sha256'])
+
+        # --format both reuses existing verified PDF and builds PPTX on same snapshot
+        both_res = subprocess.run(
+            [sys.executable, str(SCRIPTS / 'orchestrate/ppt_pipeline.py'),
+             str(self.root), 'export', '--snapshot', frozen['path'], '--format', 'both'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(both_res.returncode, 0, both_res.stderr or both_res.stdout)
+        rec_both = json.loads(both_res.stdout)
+        self.assertEqual(Path(rec_both['output_path']), job / 'final_deck.pptx')
+        self.assertEqual(Path(rec_both['pdf_output_path']), pdf_target)
+        self.assertTrue((self.root / 'final_deck.pptx').is_file())
+        self.assertTrue((self.root / 'final_deck.pdf').is_file())
+        self.assertEqual(len(Presentation(self.root / 'final_deck.pptx').slides), 2)
+        self.assertEqual(ps.read(self.root / ps.PROJECT / 'export.json')['pdf_sha256'], rec_both['pdf_sha256'])
+        self.assertEqual(ps.read(self.root / ps.PROJECT / 'export.json')['pptx_sha256'], rec_both['pptx_sha256'])
+
+        # Invalid --format rejected by CLI
+        bad_fmt = subprocess.run(
+            [sys.executable, str(SCRIPTS / 'orchestrate/ppt_pipeline.py'),
+             str(self.root), 'export', '--format', 'docx'],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_fmt.returncode, 0)
+
+    def test_pdf_inline_svg_rejects_out_of_root_image_path(self):
+        frozen_dir = self.root / '_internal/06_workbench/snapshots/snap_test'
+        scene = frozen_dir / 'scenes' / 'alpha.svg'
+        scene.parent.mkdir(parents=True, exist_ok=True)
+        scene.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080">'
+            '<image href="../../../../../etc/passwd" x="0" y="0" width="100" height="100"/></svg>',
+            encoding='utf-8',
+        )
+        frozen = {
+            'root': str(frozen_dir),
+            'order': ['alpha'],
+            'pages': [{'page_key': 'alpha', 'svg': 'scenes/alpha.svg'}],
+        }
+        with self.assertRaisesRegex(ValueError, 'outside project'):
+            pipeline.build_pdf_html(frozen)
 
 
 class FourPieceApprovalTests(unittest.TestCase):

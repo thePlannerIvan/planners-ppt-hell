@@ -78,7 +78,7 @@ class WorkbenchToolsTests(harness.WorkbenchBrowserTests):
             'edits': [{'element_id': 'heading', 'kind': 'text', 'value': text}],
         }, browser=True)
         self.assertTrue(result['ok'], result)
-        self.page.evaluate('() => onHostChanged()')
+        self.page.evaluate('() => onHostChanged(true)')
 
     def feedback_draft(self, feedback='First feedback'):
         self.page.evaluate("""feedback => {
@@ -170,7 +170,8 @@ class WorkbenchToolsTests(harness.WorkbenchBrowserTests):
         self.assertEqual(self.page.evaluate('() => page().revision'), current)
         self.page.locator('#svgStageWrap text').first.dblclick()
         self.assertFalse(self.page.locator('#inlineCanvasEditor').is_visible())
-        self.assertTrue(self.page.locator('#inlineTextInput').is_disabled())
+        self.assertEqual(self.page.locator('#inlineTextInput').count(), 0)
+        self.assertFalse(self.page.locator('#microEditBar').is_visible())
         self.page.locator('#restoreRevision').click()
         self.assertTrue(self.page.locator('#restoreDialog').is_visible())
         self.assertFalse(any(body.get('op') == 'restore' for body in self.calls))
@@ -306,7 +307,7 @@ class WorkbenchToolsTests(harness.WorkbenchBrowserTests):
                                 'assets': [], 'rewrite_elements': []}},
         }, browser=True)
         self.assertTrue(result['ok'], result)
-        self.page.evaluate('() => onHostChanged()')
+        self.page.evaluate('() => onHostChanged(true)')
         self.assertIn('External persisted feedback', self.page.locator('#pendingTasks').inner_text())
         self.assertEqual(self.page.evaluate('() => state.alpha.feedback'), '')
         self.assertEqual(self.wakes, [])
@@ -320,7 +321,7 @@ class WorkbenchToolsTests(harness.WorkbenchBrowserTests):
             'note': 'Completed task', 'results': {'alpha': harness.get_page(self.root, 'alpha')['revision']},
         })
         self.assertTrue(result['ok'], result)
-        self.page.evaluate('() => onHostChanged()')
+        self.page.evaluate('() => onHostChanged(true)')
         self.assertNotIn('First feedback', self.page.locator('#pendingTasks').inner_text())
         self.assertIn('First feedback', self.history_text())
         self.assertEqual(self.page.locator('.canvas-region-box').count(), 0)

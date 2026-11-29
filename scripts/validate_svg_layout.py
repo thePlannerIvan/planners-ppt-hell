@@ -1,32 +1,5 @@
 #!/usr/bin/env python3
-"""SVG checks that protect PPT conversion and catch real defects — not design taste.
-
-Two exits, and this validator runs the half that fits the exit it is told about
-(`--route`, or the route recorded in the project state):
-
-**Both routes** — defects that are wrong on any page regardless of style: text
-overlapping text, an element (rect, image, or **text**) leaving the canvas, an empty
-page, `<text>` without an explicit fill, an illegal `font-weight`, images that are not
-real local project files, and stretched bitmaps.
-
-**Slides route only** — the constraints whose only reason to exist is "the converter
-cannot handle it": prohibited elements/attributes, `rotate`/`skew`/`matrix`, `tspan`
-line-break form, and the readability floor (it is derived from the 1px = 0.5pt slide
-conversion). Plus the strict-template lock checks. The video exit renders to PNG, so
-`<style>`, animation and visual effects are legitimate there, and its font sizes are
-judged by looking at the rendered page.
-
-Every skipped check is reported in `skipped_rules` with the reason. Nothing disappears
-silently: this Skill's whole subject is failing loudly.
-
-What was retired: the readability/density/composition heuristics
-(font-size tiers, body-text floor at 20px, empty-region, module utilization,
-canvas coverage, density imbalance, footer-zone, safe-margin, image-slot,
-approved image ratios, the page_mode rhythm scan). They did not protect correctness;
-they encoded one house style and pushed every deck toward sparse, uniform,
-card-based pages — the opposite of a dense, designed proposal. Design judgement now
-belongs to the model, which renders the page and looks at it.
-"""
+"""SVG checks that protect PPT conversion and catch real defects — not design taste."""
 from image_diagnostics import image_frames
 
 import argparse
@@ -38,24 +11,15 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parent / "template"))
 from canvas_frame import Canvas, project_frame, FRAME_H, FRAME_H_INT, FRAME_VIEWBOX, FRAME_W, FRAME_W_INT  # noqa: E402
-try:
-    from layout_canvas import TEMPLATE_CANVAS_VERSION, locked_sha256  # noqa: E402
-except ImportError:
-    TEMPLATE_CANVAS_VERSION = "2"
-
-    def locked_sha256(_path):
-        raise ValueError("legacy layout_canvas module not present")
-
 from lib.svg_geometry import compose_axis_aligned, parse_axis_aligned_transform
-from project_state import digest, sha
-from project_state import DEFAULT_ROUTE, ROUTES, project_root_of, route as project_route  # noqa: E402
+from lib.svg_style_inline import css_declarations, resolve_var_string
+from project_state import digest, sha, project_root_of  # noqa: E402
 
 def validator_fingerprint(scripts):
     """Identify the local rules that produced a cached check report."""
-    paths = ('validate_svg_layout.py', 'lib/svg_geometry.py', 'image_diagnostics.py',
-             'canvas_frame.py', 'project_state.py', 'template/layout_canvas.py')
+    paths = ('validate_svg_layout.py', 'lib/svg_geometry.py', 'lib/svg_style_inline.py',
+             'image_diagnostics.py', 'canvas_frame.py', 'project_state.py')
     return digest({name: sha(scripts / name) if (scripts / name).is_file() else None
                    for name in paths})
 
@@ -84,84 +48,6 @@ PROHIBITED_ATTRIBUTES = [
 PROHIBITED_TRANSFORMS = ["rotate(", "skew(", "skewX(", "skewY(", "matrix("]
 
 
-# ── Which half runs on which route ────────────────────────────────
-
-
-
-def skipped_rules_for_route(route):
-    """这条路线不跑的那几组检查，以及每一条为什么被跳过。
-
-    跳过也要写进输出：静默消失正是这个 Skill 要防的失败方式。
-    两个出口各有一半不跑，所以两边都要说得出来。
-    """
-    if route == "video":
-        return [
-            {"rule": "TEXT_BELOW_READABILITY_FLOOR",
-             "codes": ["TEXT_BELOW_READABILITY_FLOOR"],
-             "why": "字号下限来自 1px=0.5pt 的幻灯片换算，是幻灯片语义；"
-                    "视频画面的字号合不合适，看渲染图判断。"},
-            {"rule": "PROHIBITED_ELEMENTS",
-             "codes": [f"PROHIBITED_{name.upper()}" for name in PROHIBITED_ELEMENTS],
-             "why": f"这一组唯一的原因是「转换器处理不了」（{', '.join(PROHIBITED_ELEMENTS)}）；"
-                    "视频出口是 PNG，滤镜与动画都承载得住。"},
-            {"rule": "PROHIBITED_ATTRIBUTES",
-             "codes": [f"PROHIBITED_{attr.replace('-', '_').upper()}" for attr in PROHIBITED_ATTRIBUTES],
-             "why": "这些属性同样只因转换器不支持而被禁；PNG 渲染不受影响。"},
-            {"rule": "PROHIBITED_TRANSFORM",
-             "codes": ["PROHIBITED_TRANSFORM"],
-             "why": "rotate／skew／matrix 只在转 PPT 时不可靠；视频出口按页面自己的坐标渲染。"},
-            {"rule": "SLIDE_LAYOUT_GUARDS",
-             "codes": ["LINE_CROSSES_TEXT", "EMOJI_IN_SLIDE_TEXT", "TEXT_OVERFLOWS_CONTAINER"],
-             "why": "这三道防线针对幻灯片排版与转 PPTX 溢出/Emoji 位图失真；视频出口按 PNG 画面审阅。"},
-            {"rule": "FIDELITY_TEMPLATE",
-             "codes": ["FIDELITY_*", "REQUIRED_FIDELITY_COMPONENT_MISSING", "UNKNOWN_FIDELITY_LAYOUT"],
-             "why": "严格模板锁层属于模板库，只服务幻灯片出口；视频路线不套模板库。"},
-        ]
-    return [
-        {"rule": "MISSING_ELEMENT_ID",
-         "codes": ["MISSING_ELEMENT_ID"],
-         "why": "元素 id 在视频路线只是可选增强（整页也能交给 Craft），不是交接门槛。"
-                "幻灯片出口的消费者是 PPTX，不靠 id，所以这条检查不在这条路上跑。"},
-        {"rule": "DUPLICATE_ELEMENT_ID",
-         "codes": ["DUPLICATE_ELEMENT_ID"],
-         "why": "页内重复 id 是 SVG 自身的唯一性问题，不属于「视频要求元素 id」；"
-                "视频路线仍按 error 处理。幻灯片出口不按 id 指名，所以这条检查不在这条路上跑。"},
-    ]
-
-
-def _element_ids(root, include_root):
-    return [node.get("id").strip() for node in root.iter()
-            if (include_root or node is not root) and node.get("id") and node.get("id").strip()]
-
-
-def element_ids_below_svg(root):
-    """`<svg>` 之下每个元素自己的 `id`——回答「有没有可指名的元素」。"""
-    return _element_ids(root, include_root=False)
-
-
-def document_ids(root):
-    """整份 SVG 里所有元素的 `id`，**含根 `<svg>`**——回答「这份 id 合法且不歧义吗」。"""
-    return _element_ids(root, include_root=True)
-
-
-def duplicated_ids(ids):
-    """出现过一次以上的 id：[(名字, 次数)]，按名字排序。"""
-    counts = {}
-    for name in ids:
-        counts[name] = counts.get(name, 0) + 1
-    return sorted((name, count) for name, count in counts.items() if count > 1)
-
-
-def resolve_route(explicit, path):
-    """这条路线是哪一个，以及是从哪读到的（把来源说出来，别让它成为一个暗默认）。"""
-    if explicit in ROUTES:
-        return explicit, f"--route {explicit}"
-    root = project_root_of(path)
-    if root is None:
-        return DEFAULT_ROUTE, "默认：这个路径不在任何 ppt-hell 项目里（项目状态里没有路线记录）"
-    return project_route(root), f"项目状态：{root}/_internal/00_project/page_manifest.json"
-
-
 # ── Helpers ──────────────────────────────────────────────────────
 
 def parse_float(value, default=0.0):
@@ -178,6 +64,136 @@ def parse_color(value):
     if v.startswith("URL("):
         return None
     return v
+
+
+_NAMED_RGB = {
+    "white": (255, 255, 255),
+    "black": (0, 0, 0),
+    "yellow": (255, 255, 0),
+    "lightyellow": (255, 255, 224),
+    "lemonchiffon": (255, 250, 205),
+    "lightgoldenrodyellow": (250, 250, 210),
+    "cornsilk": (255, 248, 220),
+    "gold": (255, 215, 0),
+    "khaki": (240, 230, 140),
+    "palegoldenrod": (238, 232, 170),
+    "ivory": (255, 255, 240),
+    "snow": (255, 250, 250),
+    "whitesmoke": (245, 245, 245),
+    "aliceblue": (240, 248, 255),
+    "ghostwhite": (248, 248, 255),
+}
+
+
+def parse_rgb_color(value, custom_properties=None):
+    """Resolve CSS vars and parse hex/rgb()/rgba()/named color into (r, g, b, alpha)."""
+    if not value:
+        return None
+    resolved = resolve_var_string(str(value).strip(), custom_properties or {}).strip()
+    low = resolved.lower()
+    if not low or low in ("none", "transparent") or low.startswith("url("):
+        return None
+    if low in _NAMED_RGB:
+        r, g, b = _NAMED_RGB[low]
+        return (r, g, b, 1.0)
+    if re.fullmatch(r"#[0-9a-f]{3}", low):
+        return (int(low[1] * 2, 16), int(low[2] * 2, 16), int(low[3] * 2, 16), 1.0)
+    if re.fullmatch(r"#[0-9a-f]{6}", low):
+        return (int(low[1:3], 16), int(low[3:5], 16), int(low[5:7], 16), 1.0)
+    if re.fullmatch(r"#[0-9a-f]{8}", low):
+        return (int(low[1:3], 16), int(low[3:5], 16), int(low[5:7], 16), int(low[7:9], 16) / 255.0)
+    m = re.fullmatch(r"rgba?\(\s*([^)]+)\s*\)", low)
+    if m:
+        parts = [p.strip() for p in m.group(1).split(",")]
+        if len(parts) in (3, 4):
+            def _chan(tok):
+                if tok.endswith("%"):
+                    return max(0, min(255, int(round(float(tok[:-1]) * 2.55))))
+                return max(0, min(255, int(round(float(tok)))))
+            try:
+                r, g, b = _chan(parts[0]), _chan(parts[1]), _chan(parts[2])
+                a = float(parts[3]) if len(parts) == 4 else 1.0
+                return (r, g, b, max(0.0, min(1.0, a)))
+            except ValueError:
+                return None
+    return None
+
+
+def srgb_luma(rgb):
+    return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0
+
+
+def rgb_hsv(rgb):
+    r, g, b = rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0
+    mx, mn = max(r, g, b), min(r, g, b)
+    diff = mx - mn
+    if diff == 0:
+        h = 0.0
+    elif mx == r:
+        h = (60.0 * ((g - b) / diff) + 360.0) % 360.0
+    elif mx == g:
+        h = (60.0 * ((b - r) / diff) + 120.0) % 360.0
+    else:
+        h = (60.0 * ((r - g) / diff) + 240.0) % 360.0
+    s = 0.0 if mx == 0 else diff / mx
+    return (h, s, mx)
+
+
+def is_high_luma_yellow(rgb):
+    if rgb is None or rgb[3] <= 0.1:
+        return False
+    h, s, _ = rgb_hsv(rgb)
+    return srgb_luma(rgb) > 0.70 and 38.0 <= h <= 78.0 and s >= 0.25
+
+
+def _gradient_luma(root, url_value, custom_properties):
+    m = re.search(r"url\(\s*#([^)\s]+)\s*\)", str(url_value or ""))
+    if not m:
+        return None
+    grad_id = m.group(1)
+    for node in root.iter():
+        tag = node.tag.split("}")[-1]
+        if tag in ("linearGradient", "radialGradient") and node.get("id") == grad_id:
+            lumas = []
+            for stop in node:
+                if stop.tag.split("}")[-1] != "stop":
+                    continue
+                stop_color = stop.get("stop-color") or css_declarations(stop.get("style")).get("stop-color")
+                rgba = parse_rgb_color(stop_color, custom_properties)
+                if rgba and rgba[3] >= 0.5:
+                    lumas.append(srgb_luma(rgba))
+            return min(lumas) if lumas else None
+    return None
+
+
+def _effective_bg_luma(point, el_z, bg_rects):
+    px, py = point
+    for rz, rb, bg_luma in reversed(bg_rects):
+        if rz >= el_z:
+            continue
+        if (rb[0] - 2.0 <= px <= rb[0] + rb[2] + 2.0) and (rb[1] - 2.0 <= py <= rb[1] + rb[3] + 2.0):
+            return bg_luma
+    return 1.0
+
+
+def _shape_sample_point(node, parent_map):
+    tag = node.tag.split("}")[-1]
+    dx, dy, sx, sy = get_accumulated_transform(node, parent_map)
+    if tag == "line":
+        x1, y1, x2, y2 = line_coords(node, parent_map)
+        return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+    if tag == "rect":
+        rx, ry, rw, rh = rect_box(node, parent_map)
+        return (rx + rw / 2.0, ry + rh / 2.0)
+    if tag in ("circle", "ellipse"):
+        return (dx + parse_float(node.get("cx")) * sx, dy + parse_float(node.get("cy")) * sy)
+    raw = node.get("points") or node.get("d") or ""
+    nums = [float(v) for v in re.findall(r"[-+]?(?:\d*\.)?\d+(?:[eE][-+]?\d+)?", raw)]
+    if len(nums) >= 2:
+        xs = nums[0::2]
+        ys = nums[1::2]
+        return (dx + (sum(xs) / len(xs)) * sx, dy + (sum(ys) / len(ys)) * sy)
+    return (dx, dy)
 
 
 def get_accumulated_transform(node, parent_map):
@@ -217,8 +233,8 @@ def is_in_non_rendering_container(node, parent_map):
 
 
 # ── 同一份 SVG 里内联的 <style> ─────────────────────────────────
-# 视频出口的画法是把主题的 `:root` token 块与 class 规则内联进每一页（见 03_video_route.md），
-# 元素用 `class` + `var(--…)` 取值。所以「一个 <text> 有没有填色/字体」要连样式表一起看。
+# 页面可将 `:root` token 块与 class 规则内联进每一页，元素用 `class` + `var(--…)` 取值。
+# 所以「一个 <text> 有没有填色/字体」要连样式表一起看。
 
 XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 STYLE_ELEMENT_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.S | re.I)
@@ -229,21 +245,6 @@ CSS_DECLARATION_RE = re.compile(r"var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([^()]*))?
 # 带元素名、伪类、属性选择器或 > + ~ 的一律不算数——宁可让人写显式属性，
 # 也不要把「没取到值」误判成「取到了」。
 CLASS_COMPOUND_RE = re.compile(r"^(?:\.[A-Za-z_][-\w]*)+$")
-
-
-def css_declarations(text):
-    declarations = {}
-    for piece in str(text or "").split(";"):
-        if ":" not in piece:
-            continue
-        prop, value = piece.split(":", 1)
-        prop = prop.strip()
-        if not prop.startswith("--"):
-            prop = prop.lower()
-        value = value.strip()
-        if prop and value:
-            declarations[prop] = value
-    return declarations
 
 
 def class_list(node):
@@ -359,36 +360,55 @@ def undefined_css_vars(value, custom_properties):
             if token not in custom_properties]
 
 
-def estimate_text_width(content, font_size):
+def _is_pingfang_or_cjk_font(font_family):
+    fam = str(font_family or "").lower()
+    return any(kw in fam for kw in (
+        "pingfang", "苹方", "hiragino", "yahei", "microsoft", "noto sans sc", "noto sans cjk", "source han"
+    ))
+
+
+_NARROW_UNICODE_SYMBOLS = frozenset("•·×÷±°§†‡")
+
+
+def estimate_text_width(content, font_size, font_family=None):
+    cjk_font = _is_pingfang_or_cjk_font(font_family)
     w = 0.0
     for ch in content:
-        w += font_size * (0.56 if ord(ch) < 128 else 0.92)
+        if ord(ch) < 128 or ch in _NARROW_UNICODE_SYMBOLS:
+            w += font_size * 0.56
+        else:
+            is_cjk = ("\u4e00" <= ch <= "\u9fff") or ("\u3000" <= ch <= "\u303f") or ("\uff00" <= ch <= "\uffef")
+            w += font_size * 0.92 * (1.10 if (cjk_font or is_cjk) else 1.0)
     return w
 
 
-def estimate_text_box(node, parent_map, rules=None):
+def estimate_text_box(node, parent_map, rules=None, custom_properties=None):
     """Estimated ink box. Honors text-anchor, <tspan dy> multi-line height/width,
-    <tspan font-size>, and letter-spacing."""
+    <tspan font-size>, font-family (PingFang SC +10% calibration), and letter-spacing."""
     dx, dy, sx, sy = get_accumulated_transform(node, parent_map)
     scale_f = min(sx, sy)
     x = dx + parse_float(node.get("x")) * sx
     y = dy + parse_float(node.get("y")) * sy
+    cprops = custom_properties or {}
 
     raw_fs = text_style_value(node, parent_map, rules or [], "font-size")
     base_fs = parse_float(raw_fs, 24.0) * scale_f
     base_ls = parse_float(text_style_value(node, parent_map, rules or [], "letter-spacing"), 0.0) * scale_f
+    raw_fam = text_style_value(node, parent_map, rules or [], "font-family")
+    base_fam = resolve_var_string(str(raw_fam or ""), cprops)
 
     # Split into logical lines when child <tspan> has non-zero dy
     lines = [{"dy": 0.0, "w": 0.0, "max_fs": base_fs}]
     if node.text and node.text.strip():
         txt = TEXT_RE.sub(" ", node.text.strip())
-        lines[-1]["w"] += estimate_text_width(txt, base_fs) + max(0.0, base_ls) * len(txt)
+        lines[-1]["w"] += estimate_text_width(txt, base_fs, base_fam) + max(0.0, base_ls) * len(txt)
 
     for child in node:
         ctag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
         if ctag == "tspan":
             cfs = parse_float(child.get("font-size"), base_fs / scale_f if scale_f else 24.0) * scale_f
             cls_val = parse_float(child.get("letter-spacing"), base_ls / scale_f if scale_f else 0.0) * scale_f
+            cfam = resolve_var_string(str(child.get("font-family") or base_fam or ""), cprops)
             cdy_str = child.get("dy")
             cdy = 0.0
             if cdy_str:
@@ -403,11 +423,11 @@ def estimate_text_box(node, parent_map, rules=None):
                     y += cdy
             if child.text and child.text.strip():
                 ctxt = TEXT_RE.sub(" ", child.text.strip())
-                lines[-1]["w"] += estimate_text_width(ctxt, cfs) + max(0.0, cls_val) * len(ctxt)
+                lines[-1]["w"] += estimate_text_width(ctxt, cfs, cfam) + max(0.0, cls_val) * len(ctxt)
                 lines[-1]["max_fs"] = max(lines[-1]["max_fs"], cfs)
         if child.tail and child.tail.strip():
             ttxt = TEXT_RE.sub(" ", child.tail.strip())
-            lines[-1]["w"] += estimate_text_width(ttxt, base_fs) + max(0.0, base_ls) * len(ttxt)
+            lines[-1]["w"] += estimate_text_width(ttxt, base_fs, base_fam) + max(0.0, base_ls) * len(ttxt)
 
     non_empty_lines = [ln for ln in lines if ln["w"] > 0]
     if not non_empty_lines:
@@ -504,72 +524,9 @@ def issue(severity, code, message, target=None, detail=None, hint=None):
     return i
 
 
-# ── Fidelity template component checks (only in the strict-template branch) ──
-
-def fidelity_component_node_errors(component, node):
-    """Validate a v2 fidelity instance beyond the presence of its ID."""
-    errors = []
-    geometry = component.get("geometry", {})
-    preset = component.get("shape", {}).get("preset")
-    expected_tag = "image" if component.get("source_kind") == "asset" else {
-        "roundRect": "rect", "rect": "rect", "ellipse": "ellipse", "line": "line",
-    }.get(preset, "rect")
-    actual_tag = node.tag.rsplit("}", 1)[-1]
-    component_id = component.get("component_id", "")
-    if actual_tag != expected_tag:
-        return [("FIDELITY_COMPONENT_TYPE_MISMATCH",
-                 f"Template component {component_id} must be <{expected_tag}>, got <{actual_tag}>")]
-
-    if expected_tag in {"rect", "image"}:
-        actual_geometry = {key: parse_float(node.get(key)) for key in ("x", "y", "width", "height")}
-        expected_geometry = {key: float(geometry.get(key, 0)) for key in actual_geometry}
-        positive = actual_geometry["width"] > 0 and actual_geometry["height"] > 0
-    elif expected_tag == "ellipse":
-        actual_geometry = {key: parse_float(node.get(key)) for key in ("cx", "cy", "rx", "ry")}
-        expected_geometry = {
-            "cx": float(geometry.get("x", 0)) + float(geometry.get("width", 0)) / 2,
-            "cy": float(geometry.get("y", 0)) + float(geometry.get("height", 0)) / 2,
-            "rx": float(geometry.get("width", 0)) / 2,
-            "ry": float(geometry.get("height", 0)) / 2,
-        }
-        positive = actual_geometry["rx"] > 0 and actual_geometry["ry"] > 0
-    else:
-        actual_geometry = {key: parse_float(node.get(key)) for key in ("x1", "y1", "x2", "y2")}
-        expected_geometry = {
-            "x1": float(geometry.get("x", 0)), "y1": float(geometry.get("y", 0)),
-            "x2": float(geometry.get("x", 0)) + float(geometry.get("width", 0)),
-            "y2": float(geometry.get("y", 0)) + float(geometry.get("height", 0)),
-        }
-        positive = math.hypot(actual_geometry["x2"] - actual_geometry["x1"],
-                              actual_geometry["y2"] - actual_geometry["y1"]) > 0
-    if not positive:
-        errors.append(("FIDELITY_COMPONENT_EMPTY", f"Template component {component_id} has zero visual geometry"))
-    if component.get("geometry_policy", "fixed") == "fixed":
-        mismatched = [key for key in expected_geometry if abs(actual_geometry[key] - expected_geometry[key]) > 3.0]
-        if mismatched:
-            errors.append(("FIDELITY_COMPONENT_GEOMETRY_MISMATCH",
-                           f"Template component {component_id} changed fixed geometry: {', '.join(mismatched)}"))
-
-    if expected_tag != "image":
-        style = component.get("style", {})
-        keys = ("stroke", "stroke_width") if expected_tag == "line" else ("fill", "stroke", "stroke_width")
-        for key in keys:
-            if key == "stroke_width":
-                expected_width = float(style.get(key) or 0)
-                if expected_width and abs(parse_float(node.get("stroke-width")) - expected_width) > 1.0:
-                    errors.append(("FIDELITY_COMPONENT_STYLE_MISMATCH",
-                                   f"Template component {component_id} changed stroke-width"))
-                continue
-            expected = parse_color(style.get(key))
-            if expected and parse_color(node.get(key)) != expected:
-                errors.append(("FIDELITY_COMPONENT_STYLE_MISMATCH",
-                               f"Template component {component_id} changed {key}: expected {expected}"))
-    return errors
-
-
 # ── Per-file validation ──────────────────────────────────────────
 
-def validate_file(path, page_mode=DEFAULT_MODE, margin=MARGIN, quick_mode=False, route=DEFAULT_ROUTE, frame=None):
+def validate_file(path, page_mode=DEFAULT_MODE, margin=MARGIN, quick_mode=False, frame=None):
     frame = frame or project_frame(project_root_of(path))
     content = Path(path).read_text(encoding="utf-8-sig")
     uncommented = XML_COMMENT_RE.sub("", content)
@@ -580,8 +537,6 @@ def validate_file(path, page_mode=DEFAULT_MODE, margin=MARGIN, quick_mode=False,
     E = lambda code, msg, **kw: errors.append(issue("error", code, msg, **kw))
     W = lambda code, msg, **kw: warnings.append(issue("warning", code, msg, **kw))
     I = lambda code, msg, **kw: infos.append(issue("info", code, msg, **kw))
-    slides = route != "video"
-    skipped = skipped_rules_for_route(route)
 
     # Project canvas is a selected input, not a validator-owned constant.
     if root.get("width") != str(frame.width) or root.get("height") != str(frame.height):
@@ -589,26 +544,25 @@ def validate_file(path, page_mode=DEFAULT_MODE, margin=MARGIN, quick_mode=False,
     if root.get("viewBox") != frame.viewbox:
         E("INVALID_VIEWBOX", f'SVG root must use viewBox="{frame.viewbox}"', target="svg_root")
 
-    # ── SVG → PPT compatibility (slides route only) ──
-    if slides:
-        seen_els = {n.tag.split("}")[-1].lower() for n in root.iter()}
-        for el_name in PROHIBITED_ELEMENTS:
-            if el_name.lower() in seen_els or f"<{el_name}".lower() in uncommented.lower():
-                E(f"PROHIBITED_{el_name.upper()}", f"SVG uses <{el_name}> — unsupported in PPT conversion",
-                  target="svg_structure")
-        seen_attrs = {k.split("}")[-1].lower() for n in root.iter() for k in n.attrib}
-        for attr in PROHIBITED_ATTRIBUTES:
-            if attr.lower() in seen_attrs:
-                E(f"PROHIBITED_{attr.replace('-', '_').upper()}",
-                  f"SVG uses {attr} — unsupported in PPT conversion", target="svg_structure")
-        all_transforms = " ".join((n.get("transform") or "") for n in root.iter()).lower()
-        for tf in PROHIBITED_TRANSFORMS:
-            if tf.lower() in all_transforms:
-                E("PROHIBITED_TRANSFORM", f"SVG uses transform with {tf} — unsupported in PPT conversion",
-                  target="svg_structure")
-                break
+    # ── SVG → PPT compatibility ──
+    seen_els = {n.tag.split("}")[-1].lower() for n in root.iter()}
+    for el_name in PROHIBITED_ELEMENTS:
+        if el_name.lower() in seen_els or f"<{el_name}".lower() in uncommented.lower():
+            E(f"PROHIBITED_{el_name.upper()}", f"SVG uses <{el_name}> — unsupported in PPT conversion",
+              target="svg_structure")
+    seen_attrs = {k.split("}")[-1].lower() for n in root.iter() for k in n.attrib}
+    for attr in PROHIBITED_ATTRIBUTES:
+        if attr.lower() in seen_attrs:
+            E(f"PROHIBITED_{attr.replace('-', '_').upper()}",
+              f"SVG uses {attr} — unsupported in PPT conversion", target="svg_structure")
+    all_transforms = " ".join((n.get("transform") or "") for n in root.iter()).lower()
+    for tf in PROHIBITED_TRANSFORMS:
+        if tf.lower() in all_transforms:
+            E("PROHIBITED_TRANSFORM", f"SVG uses transform with {tf} — unsupported in PPT conversion",
+              target="svg_structure")
+            break
 
-    # ── Images must be real local project files, never stretched (both routes) ──
+    # ── Images must be real local project files, never stretched ──
     image_nodes = [
         n for n in (list(root.findall(".//{http://www.w3.org/2000/svg}image")) or list(root.findall(".//image")))
         if not is_in_non_rendering_container(n, parent_map)
@@ -632,29 +586,7 @@ def validate_file(path, page_mode=DEFAULT_MODE, margin=MARGIN, quick_mode=False,
         for diagnostic in image['issues']:
             W(diagnostic['code'], diagnostic['message'], target=image['element_id'])
 
-    # ── 元素 id 只是可选增强，不是视频交接的门槛 ──
-    # 没有 id：整页仍可被 Video Craft 当作一张画面使用；只有元素级动效才需要 id。
-    # 因此这里只报 info，不改 status、不拦保存与快照。
-    if not slides:
-        ids = element_ids_below_svg(root)
-        if not ids:
-            I("MISSING_ELEMENT_ID",
-              "这一页在 <svg> 之下没有元素 id。仍可作为整页画面交给 Video Craft；"
-              "只有要做元素级动效时才建议补 id。",
-              target="svg_structure",
-              hint="可选：给可能被强调的元素一个稳定 id；不需要元素级动效时忽略。")
-        duplicates = duplicated_ids(document_ids(root))
-        if duplicates:
-            page_key = Path(path).stem
-            E("DUPLICATE_ELEMENT_ID",
-              "这一页里有重复的 id：" + "、".join(f"{name}（{count} 次）" for name, count in duplicates)
-              + "。同一份 SVG 里 id 应唯一——重复的 id 是非法 HTML，若要做元素级动效，"
-                "按 id 指名只会命中第一个。",
-              target="svg_structure",
-              detail="重复的是这份 SVG 里的元素 id（含根 <svg> 自己的 id；data-*-id 与注释不计）。",
-              hint=f"需要元素级动效时，把 page_key 放进 id（例如 {page_key}-caption-1）；不需要时可忽略。")
-
-    # ── Text: fill / family / weight / CSS vars (both routes support <style> + :root var(--...)) ──
+    # ── Text: fill / family / weight / CSS vars (supports <style> + :root var(--...)) ──
     text_nodes = [
         n for n in (list(root.findall(".//{http://www.w3.org/2000/svg}text")) or list(root.findall(".//text")))
         if not is_in_non_rendering_container(n, parent_map)
@@ -700,15 +632,14 @@ def validate_file(path, page_mode=DEFAULT_MODE, margin=MARGIN, quick_mode=False,
                   target=tid, detail=detail,
                   hint=f"在页内 <style> 的 :root 里定义 {token}（值从所选模板或风格文档取），或改用一个已定义的 token。")
 
-        # ── Guard 2 (slides only): EMOJI_IN_SLIDE_TEXT ──
-        if slides:
-            found_emojis = sorted(set(EMOJI_RE.findall(full_txt)))
-            if found_emojis:
-                E("EMOJI_IN_SLIDE_TEXT",
-                  f"<text> contains system bitmap emoji ({''.join(found_emojis)}): '{snippet}…' — "
-                  "use native SVG geometric icons or monospace index numbers (01, 02) instead",
-                  target=tid,
-                  hint="严禁用 🛡️💧🎯⚠️ 等系统 Emoji 当图标；请改用原生 SVG 几何路径或等宽数字编号。")
+        # ── Guard 2: EMOJI_IN_SLIDE_TEXT ──
+        found_emojis = sorted(set(EMOJI_RE.findall(full_txt)))
+        if found_emojis:
+            E("EMOJI_IN_SLIDE_TEXT",
+              f"<text> contains system bitmap emoji ({''.join(found_emojis)}): '{snippet}…' — "
+              "use native SVG geometric icons or monospace index numbers (01, 02) instead",
+              target=tid,
+              hint="严禁用 🛡️💧🎯⚠️ 等系统 Emoji 当图标；请改用原生 SVG 几何路径或等宽数字编号。")
 
         _, _, sx, sy = get_accumulated_transform(node, parent_map)
         raw_fs = text_style_value(node, parent_map, stylesheet_rules, "font-size")
@@ -716,20 +647,19 @@ def validate_file(path, page_mode=DEFAULT_MODE, margin=MARGIN, quick_mode=False,
         if fs > 0:
             font_sizes.append(fs)
 
-    # ── Readability floor, per declared reading mode (slides route only) ──
-    if slides:
-        floor = MODE_FLOOR.get(page_mode, MODE_FLOOR[DEFAULT_MODE])
-        for idx, node in enumerate(text_nodes, 1):
-            _, _, sx, sy = get_accumulated_transform(node, parent_map)
-            raw_fs = text_style_value(node, parent_map, stylesheet_rules, "font-size")
-            fs = parse_float(raw_fs, 0) * min(sx, sy)
-            if 0 < fs < floor:
-                snippet = "".join(node.itertext()).strip()[:30]
-                E("TEXT_BELOW_READABILITY_FLOOR",
-                  f"font-size {fs:.0f}px is below the {page_mode} floor of {floor:.0f}px "
-                  f"(≈{floor * 0.5:.0f}pt): '{snippet}…'",
-                  target=f"text_{idx}",
-                  hint="Raise the size, or declare this page as a 读 page if it is meant to be read up close.")
+    # ── Readability floor, per declared reading mode ──
+    floor = MODE_FLOOR.get(page_mode, MODE_FLOOR[DEFAULT_MODE])
+    for idx, node in enumerate(text_nodes, 1):
+        _, _, sx, sy = get_accumulated_transform(node, parent_map)
+        raw_fs = text_style_value(node, parent_map, stylesheet_rules, "font-size")
+        fs = parse_float(raw_fs, 0) * min(sx, sy)
+        if 0 < fs < floor:
+            snippet = "".join(node.itertext()).strip()[:30]
+            E("TEXT_BELOW_READABILITY_FLOOR",
+              f"font-size {fs:.0f}px is below the {page_mode} floor of {floor:.0f}px "
+              f"(≈{floor * 0.5:.0f}pt): '{snippet}…'",
+              target=f"text_{idx}",
+              hint="Raise the size, or declare this page as a 读 page if it is meant to be read up close.")
 
     visible_rect_nodes = [
         n for n in (root.findall(".//{http://www.w3.org/2000/svg}rect") or root.findall(".//rect"))
@@ -744,7 +674,7 @@ def validate_file(path, page_mode=DEFAULT_MODE, margin=MARGIN, quick_mode=False,
     if not quick_mode:
         text_boxes = []
         for idx, node in enumerate(text_nodes, 1):
-            tbox = estimate_text_box(node, parent_map, stylesheet_rules)
+            tbox = estimate_text_box(node, parent_map, stylesheet_rules, custom_properties)
             if tbox[2] > 0:
                 text_boxes.append((f"text_{idx}", node, tbox, "".join(node.itertext()).strip()[:30]))
         def _is_decorative_watermark(t_node):
@@ -792,124 +722,236 @@ def validate_file(path, page_mode=DEFAULT_MODE, margin=MARGIN, quick_mode=False,
                   f"Text sits outside the {margin:.0f}px safe margin — verify on the PNG",
                   target=tid_a, detail=box_to_dict(tbox))
 
-        if slides:
-            # ── Guard 1 (slides only): LINE_CROSSES_TEXT ──
-            # Build DOM z-order index so lines masked behind opaque pill/card <rect>s are not false positives
-            dom_order = {n: idx for idx, n in enumerate(root.iter())}
-            opaque_rects = []
-            for r_node in visible_rect_nodes:
-                fill_v = (text_style_value(r_node, parent_map, stylesheet_rules, "fill") or "").strip().lower()
-                if not fill_v or fill_v in ("none", "transparent"):
-                    continue
-                op_v = parse_float(text_style_value(r_node, parent_map, stylesheet_rules, "opacity"), 1.0)
-                fop_v = parse_float(text_style_value(r_node, parent_map, stylesheet_rules, "fill-opacity"), 1.0)
-                if op_v * fop_v < 0.75:
-                    continue
-                rbox = rect_box(r_node, parent_map)
-                if not is_full_canvas_rect(rbox, frame) and rbox[2] >= 20.0 and rbox[3] >= 16.0:
-                    opaque_rects.append((dom_order.get(r_node, 0), rbox))
+        # ── Guard 1: LINE_CROSSES_TEXT ──
+        # Build DOM z-order index so lines masked behind opaque pill/card <rect>s are not false positives
+        dom_order = {n: idx for idx, n in enumerate(root.iter())}
+        opaque_rects = []
+        for r_node in visible_rect_nodes:
+            fill_v = (text_style_value(r_node, parent_map, stylesheet_rules, "fill") or "").strip().lower()
+            if not fill_v or fill_v in ("none", "transparent"):
+                continue
+            op_v = parse_float(text_style_value(r_node, parent_map, stylesheet_rules, "opacity"), 1.0)
+            fop_v = parse_float(text_style_value(r_node, parent_map, stylesheet_rules, "fill-opacity"), 1.0)
+            if op_v * fop_v < 0.75:
+                continue
+            rbox = rect_box(r_node, parent_map)
+            if not is_full_canvas_rect(rbox, frame) and rbox[2] >= 20.0 and rbox[3] >= 16.0:
+                opaque_rects.append((dom_order.get(r_node, 0), rbox))
 
-            # Collect horizontal and vertical divider segments from <line> and thin <rect>
-            divider_segments = []
-            for l_idx, l_node in enumerate(visible_line_nodes, 1):
-                stroke_v = text_style_value(l_node, parent_map, stylesheet_rules, "stroke")
-                if stroke_v == "none":
-                    continue
-                x1, y1, x2, y2 = line_coords(l_node, parent_map)
-                l_z = dom_order.get(l_node, 0)
-                if abs(y1 - y2) <= 2.0 and abs(x2 - x1) >= 40.0:
-                    divider_segments.append(("horizontal", f"line_{l_idx}", min(x1, x2), max(x1, x2), (y1 + y2) / 2.0, l_z))
-                elif abs(x1 - x2) <= 2.0 and abs(y2 - y1) >= 40.0:
-                    divider_segments.append(("vertical", f"line_{l_idx}", min(y1, y2), max(y1, y2), (x1 + x2) / 2.0, l_z))
+        # Collect horizontal and vertical divider/underline segments from <line> and thin <rect>
+        divider_segments = []
+        for l_idx, l_node in enumerate(visible_line_nodes, 1):
+            stroke_v = text_style_value(l_node, parent_map, stylesheet_rules, "stroke")
+            if stroke_v == "none":
+                continue
+            _, _, l_sx, l_sy = get_accumulated_transform(l_node, parent_map)
+            sw = parse_float(text_style_value(l_node, parent_map, stylesheet_rules, "stroke-width"), 1.0) * min(l_sx, l_sy)
+            dashed = bool((text_style_value(l_node, parent_map, stylesheet_rules, "stroke-dasharray") or "").strip())
+            x1, y1, x2, y2 = line_coords(l_node, parent_map)
+            l_z = dom_order.get(l_node, 0)
+            if abs(y1 - y2) <= 2.0 and abs(x2 - x1) >= 16.0 and sw <= 8.0:
+                divider_segments.append(("horizontal", f"line_{l_idx}", min(x1, x2), max(x1, x2), (y1 + y2) / 2.0, max(0.5, sw / 2.0), l_z, dashed))
+            elif abs(x1 - x2) <= 2.0 and abs(y2 - y1) >= 40.0 and sw <= 8.0:
+                divider_segments.append(("vertical", f"line_{l_idx}", min(y1, y2), max(y1, y2), (x1 + x2) / 2.0, max(0.5, sw / 2.0), l_z, dashed))
 
-            for r_idx, r_node in enumerate(visible_rect_nodes, 1):
-                fill_v = text_style_value(r_node, parent_map, stylesheet_rules, "fill")
-                if fill_v == "none":
-                    continue
-                rx, ry, rw, rh = rect_box(r_node, parent_map)
-                r_z = dom_order.get(r_node, 0)
-                if 0.5 <= rh <= 4.0 and rw >= 40.0:
-                    divider_segments.append(("horizontal", f"rect_{r_idx}", rx, rx + rw, ry + rh / 2.0, r_z))
-                elif 0.5 <= rw <= 4.0 and rh >= 40.0:
-                    divider_segments.append(("vertical", f"rect_{r_idx}", ry, ry + rh, rx + rw / 2.0, r_z))
+        for r_idx, r_node in enumerate(visible_rect_nodes, 1):
+            fill_v = text_style_value(r_node, parent_map, stylesheet_rules, "fill")
+            if fill_v == "none":
+                continue
+            rx, ry, rw, rh = rect_box(r_node, parent_map)
+            r_z = dom_order.get(r_node, 0)
+            if 0.5 <= rh <= 6.0 and rw >= 16.0:
+                divider_segments.append(("horizontal", f"rect_{r_idx}", rx, rx + rw, ry + rh / 2.0, rh / 2.0, r_z, False))
+            elif 0.5 <= rw <= 4.0 and rh >= 40.0:
+                divider_segments.append(("vertical", f"rect_{r_idx}", ry, ry + rh, rx + rw / 2.0, rw / 2.0, r_z, False))
 
-            for tid_a, t_node, tbox, txt_a in text_boxes:
-                tx, ty, tw, th = tbox
-                t_z = dom_order.get(t_node, 0)
-                _, _, sx, sy = get_accumulated_transform(t_node, parent_map)
-                t_fs = parse_float(text_style_value(t_node, parent_map, stylesheet_rules, "font-size"), 20.0) * min(sx, sy)
-                t_op = parse_float(text_style_value(t_node, parent_map, stylesheet_rules, "opacity"), 1.0)
-                t_fill = (text_style_value(t_node, parent_map, stylesheet_rules, "fill") or "").strip().upper()
-                # Skip giant decorative background watermark numbers (e.g. 140px #F0F0F0 or opacity <= 0.25)
-                if t_fs >= 80.0 or t_op <= 0.25 or (t_fs >= 56.0 and t_fill in ("#F0F0F0", "#EEEEEE", "#F5F5F5", "#EAECEF")):
-                    continue
+        for tid_a, t_node, tbox, txt_a in text_boxes:
+            tx, ty, tw, th = tbox
+            t_z = dom_order.get(t_node, 0)
+            _, _, sx, sy = get_accumulated_transform(t_node, parent_map)
+            t_fs = parse_float(text_style_value(t_node, parent_map, stylesheet_rules, "font-size"), 20.0) * min(sx, sy)
+            t_op = parse_float(text_style_value(t_node, parent_map, stylesheet_rules, "opacity"), 1.0)
+            t_fill = (text_style_value(t_node, parent_map, stylesheet_rules, "fill") or "").strip().upper()
+            # Skip giant decorative background watermark numbers (e.g. 140px #F0F0F0 or opacity <= 0.25)
+            if t_fs >= 80.0 or t_op <= 0.25 or (t_fs >= 56.0 and t_fill in ("#F0F0F0", "#EEEEEE", "#F5F5F5", "#EAECEF")):
+                continue
 
-                for kind, seg_id, s_min, s_max, s_pos, seg_z in divider_segments:
-                    # If the line was drawn BEFORE an opaque pill/card rect that sits behind this text, the line is occluded
-                    if seg_z < t_z and any(
-                        seg_z < rz < t_z
-                        and rb[0] - 4.0 <= tx + tw / 2.0 <= rb[0] + rb[2] + 4.0
-                        and rb[1] - 4.0 <= ty + th / 2.0 <= rb[1] + rb[3] + 4.0
-                        and rb[2] < 600.0 and rb[3] < 120.0
-                        for rz, rb in opaque_rects
-                    ):
+            for kind, seg_id, s_min, s_max, s_pos, half_t, seg_z, is_dashed in divider_segments:
+                # If the line was drawn BEFORE an opaque pill/card rect that sits behind this text, the line is occluded
+                if seg_z < t_z and any(
+                    seg_z < rz < t_z
+                    and rb[0] - 4.0 <= tx + tw / 2.0 <= rb[0] + rb[2] + 4.0
+                    and rb[1] - 4.0 <= ty + th / 2.0 <= rb[1] + rb[3] + 4.0
+                    and rb[2] < 600.0 and rb[3] < 120.0
+                    for rz, rb in opaque_rects
+                ):
+                    continue
+                if kind == "horizontal":
+                    overlap_w = min(s_max, tx + tw) - max(s_min, tx)
+                    bottom_hug = max(4.0, t_fs * 0.22)
+                    s_top, s_bot = s_pos - half_t, s_pos + half_t
+                    # Wide dashed background chart gridlines sitting below baseline are not hand-drawn underlines
+                    if is_dashed and seg_z < t_z and (s_max - s_min) >= 500.0 and s_top >= (ty + t_fs):
                         continue
-                    if kind == "horizontal":
-                        overlap_w = min(s_max, tx + tw) - max(s_min, tx)
-                        # Multi-line <tspan dy> text blocks expand downward in PPTX (+2px buffer); single-line text stops at baseline
-                        max_y_cut = (ty + th + 2.0) if th > t_fs * 1.5 else (ty + th - 1.5)
-                        if overlap_w > 8.0 and (ty + 2.0) <= s_pos <= max_y_cut:
-                            E("LINE_CROSSES_TEXT",
-                              f"Horizontal divider ({seg_id} at y={s_pos:.0f}) cuts across <text> "
-                              f"(y={ty:.0f}..{ty + th:.0f}): '{txt_a}…'",
-                              target=tid_a,
-                              detail={"divider": seg_id, "line_y": round(s_pos, 1), "text_box": box_to_dict(tbox)},
-                              hint="调整分割线 y 坐标或上移/精简文本，严禁分割线切过文字包围盒。")
-                            break
-                    else:
-                        overlap_h = min(s_max, ty + th) - max(s_min, ty)
-                        if overlap_h > 6.0 and (tx + 4.0) <= s_pos <= (tx + tw - 4.0):
-                            E("LINE_CROSSES_TEXT",
-                              f"Vertical divider ({seg_id} at x={s_pos:.0f}) cuts across <text> "
-                              f"(x={tx:.0f}..{tx + tw:.0f}): '{txt_a}…'",
-                              target=tid_a,
-                              detail={"divider": seg_id, "line_x": round(s_pos, 1), "text_box": box_to_dict(tbox)},
-                              hint="调整竖向分割线 x 坐标或缩短文本，避免竖线从字中间劈开。")
-                            break
+                    if overlap_w > 6.0 and s_bot >= (ty + 2.0) and s_top <= (ty + th + bottom_hug):
+                        is_underline_zone = s_top >= (ty + th * 0.70)
+                        E("LINE_CROSSES_TEXT",
+                          (f"Hand-drawn underline/line ({seg_id} at y={s_pos:.0f}) hugs or cuts the bottom/baseline zone of <text> "
+                           if is_underline_zone else
+                           f"Horizontal divider ({seg_id} at y={s_pos:.0f}) cuts across <text> ")
+                          + f"(y={ty:.0f}..{ty + th:.0f}): '{txt_a}…'",
+                          target=tid_a,
+                          detail={"divider": seg_id, "line_y": round(s_pos, 1), "text_box": box_to_dict(tbox)},
+                          hint=("严禁用独立 <line> 或细 <rect> 手绘强调下划线（易切字/漏字）；请改用字重、底色标牌或 <tspan> 高亮。"
+                                if is_underline_zone else
+                                "调整分割线 y 坐标或上移/精简文本，严禁分割线切过文字包围盒。"))
+                        break
+                else:
+                    overlap_h = min(s_max, ty + th) - max(s_min, ty)
+                    if overlap_h > 6.0 and (tx + 4.0) <= s_pos <= (tx + tw - 4.0):
+                        E("LINE_CROSSES_TEXT",
+                          f"Vertical divider ({seg_id} at x={s_pos:.0f}) cuts across <text> "
+                          f"(x={tx:.0f}..{tx + tw:.0f}): '{txt_a}…'",
+                          target=tid_a,
+                          detail={"divider": seg_id, "line_x": round(s_pos, 1), "text_box": box_to_dict(tbox)},
+                          hint="调整竖向分割线 x 坐标或缩短文本，避免竖线从字中间劈开。")
+                        break
 
-            # ── Guard 3 (slides only): TEXT_OVERFLOWS_CONTAINER ──
-            container_rects = []
-            for r_idx, r_node in enumerate(visible_rect_nodes, 1):
-                rbox = rect_box(r_node, parent_map)
-                rx, ry, rw, rh = rbox
-                if is_full_canvas_rect(rbox, frame):
-                    continue
-                if 36.0 <= rw <= 1760.0 and 22.0 <= rh <= 860.0:
-                    container_rects.append((f"rect_{r_idx}", rbox))
+        # ── Guard 3: TEXT_OVERFLOWS_CONTAINER ──
+        container_rects = []
+        for r_idx, r_node in enumerate(visible_rect_nodes, 1):
+            rbox = rect_box(r_node, parent_map)
+            rx, ry, rw, rh = rbox
+            if is_full_canvas_rect(rbox, frame):
+                continue
+            if 36.0 <= rw <= 1760.0 and 22.0 <= rh <= 860.0:
+                container_rects.append((f"rect_{r_idx}", rbox))
 
-            for tid_a, t_node, tbox, txt_a in text_boxes:
-                tx, ty, tw, th = tbox
-                dx, dy, sx, sy = get_accumulated_transform(t_node, parent_map)
-                anchor_x = dx + parse_float(t_node.get("x")) * sx
-                anchor_y = dy + parse_float(t_node.get("y")) * sy
-                enclosing = [
-                    (rid, rb) for rid, rb in container_rects
-                    if (rb[0] <= anchor_x <= rb[0] + rb[2]) and (rb[1] <= anchor_y <= rb[1] + rb[3])
-                ]
-                if not enclosing:
-                    continue
-                smallest_id, smallest_box = min(enclosing, key=lambda item: item[1][2] * item[1][3])
-                rx, ry, rw, rh = smallest_box
-                # For small pill badges (rh <= 56), require at least 2px horizontal fit; for cards, allow 4px tolerance
-                limit_w = rw if rh <= 56.0 else rw + 4.0
-                if tw > limit_w:
-                    W("TEXT_OVERFLOWS_CONTAINER",
-                      f"<text> estimated width ({tw:.0f}px) exceeds enclosing container {smallest_id} "
-                      f"width ({rw:.0f}px): '{txt_a}…'",
+        for tid_a, t_node, tbox, txt_a in text_boxes:
+            tx, ty, tw, th = tbox
+            dx, dy, sx, sy = get_accumulated_transform(t_node, parent_map)
+            anchor_x = dx + parse_float(t_node.get("x")) * sx
+            anchor_y = dy + parse_float(t_node.get("y")) * sy
+            enclosing = [
+                (rid, rb) for rid, rb in container_rects
+                if (rb[0] <= anchor_x <= rb[0] + rb[2]) and (rb[1] <= anchor_y <= rb[1] + rb[3])
+            ]
+            if not enclosing:
+                continue
+            smallest_id, smallest_box = min(enclosing, key=lambda item: item[1][2] * item[1][3])
+            rx, ry, rw, rh = smallest_box
+            # For small pill badges (rh <= 56), require at least 2px horizontal fit; for cards, allow 4px tolerance
+            limit_w = rw if rh <= 56.0 else rw + 4.0
+            if tw > limit_w:
+                W("TEXT_OVERFLOWS_CONTAINER",
+                  f"<text> estimated width ({tw:.0f}px) exceeds enclosing container {smallest_id} "
+                  f"width ({rw:.0f}px): '{txt_a}…'",
+                  target=tid_a,
+                  detail={"container": smallest_id, "container_box": box_to_dict(smallest_box),
+                          "text_box": box_to_dict(tbox)},
+                  hint="加宽胶囊/卡片容器（建议 width >= 字数×字号 + 32px）、缩短文案或用 <tspan dy> 换行，防止导出 PPTX 后折行溢出。")
+
+        # ── Guard 4: LOW_CONTRAST_YELLOW_ON_LIGHT ──
+        bg_rects = []
+        for r_node in visible_rect_nodes:
+            rbox = rect_box(r_node, parent_map)
+            if rbox[2] < 12.0 or rbox[3] < 12.0:
+                continue
+            op_v = parse_float(text_style_value(r_node, parent_map, stylesheet_rules, "opacity"), 1.0)
+            fop_v = parse_float(text_style_value(r_node, parent_map, stylesheet_rules, "fill-opacity"), 1.0)
+            if op_v * fop_v < 0.5:
+                continue
+            raw_fill = text_style_value(r_node, parent_map, stylesheet_rules, "fill")
+            rgba = parse_rgb_color(raw_fill, custom_properties)
+            if rgba is not None:
+                if rgba[3] * op_v * fop_v >= 0.5:
+                    bg_rects.append((dom_order.get(r_node, 0), rbox, srgb_luma(rgba)))
+            elif raw_fill and "url(" in str(raw_fill).lower():
+                gluma = _gradient_luma(root, raw_fill, custom_properties)
+                if gluma is not None:
+                    bg_rects.append((dom_order.get(r_node, 0), rbox, gluma))
+
+        for tid_a, t_node, tbox, txt_a in text_boxes:
+            t_op = parse_float(text_style_value(t_node, parent_map, stylesheet_rules, "opacity"), 1.0)
+            if t_op <= 0.1:
+                continue
+            t_z = dom_order.get(t_node, 0)
+            bg_luma = _effective_bg_luma((tbox[0] + tbox[2] / 2.0, tbox[1] + tbox[3] / 2.0), t_z, bg_rects)
+            if bg_luma <= 0.78:
+                continue
+            fills = [text_style_value(t_node, parent_map, stylesheet_rules, "fill")]
+            for child in t_node:
+                if child.tag.split("}")[-1] == "tspan":
+                    c_fill = text_style_value(child, parent_map, stylesheet_rules, "fill")
+                    if c_fill:
+                        fills.append(c_fill)
+            for raw_f in fills:
+                rgba = parse_rgb_color(raw_f, custom_properties)
+                if is_high_luma_yellow(rgba):
+                    W("LOW_CONTRAST_YELLOW_ON_LIGHT",
+                      f"Low-contrast high-luminance yellow text on bright background "
+                      f"(bg luma {bg_luma:.2f}, fg luma {srgb_luma(rgba):.2f}): '{txt_a}…'",
                       target=tid_a,
-                      detail={"container": smallest_id, "container_box": box_to_dict(smallest_box),
-                              "text_box": box_to_dict(tbox)},
-                      hint="加宽胶囊/卡片容器（建议 width >= 字数×字号 + 32px）、缩短文案或用 <tspan dy> 换行，防止导出 PPTX 后折行溢出。")
+                      detail={"fg_color": resolve_var_string(str(raw_f), custom_properties),
+                              "fg_luma": round(srgb_luma(rgba), 3), "bg_luma": round(bg_luma, 3)},
+                      hint="亮底上禁用高亮度淡黄文字；请改用深色文字（如 #111111），或为荧光强调元素垫深色底牌矩形。")
+                    break
+
+        for r_idx, r_node in enumerate(visible_rect_nodes, 1):
+            rx, ry, rw, rh = rect_box(r_node, parent_map)
+            r_z = dom_order.get(r_node, 0)
+            is_thin_rect = (0.5 <= rh <= 6.0 and rw >= 12.0) or (0.5 <= rw <= 6.0 and rh >= 12.0)
+            if is_thin_rect:
+                raw_fill = text_style_value(r_node, parent_map, stylesheet_rules, "fill")
+                rgba = parse_rgb_color(raw_fill, custom_properties)
+                bg_luma = _effective_bg_luma((rx + rw / 2.0, ry + rh / 2.0), r_z, bg_rects)
+                if bg_luma > 0.78 and is_high_luma_yellow(rgba):
+                    W("LOW_CONTRAST_YELLOW_ON_LIGHT",
+                      f"Low-contrast high-luminance yellow thin rect (rect_{r_idx}) on bright background "
+                      f"(bg luma {bg_luma:.2f}, fg luma {srgb_luma(rgba):.2f})",
+                      target=f"rect_{r_idx}",
+                      detail={"fg_color": resolve_var_string(str(raw_fill), custom_properties),
+                              "fg_luma": round(srgb_luma(rgba), 3), "bg_luma": round(bg_luma, 3)},
+                      hint="亮底上禁用淡黄细线条/色条；请改用深色线条或高对比度强调色。")
+                    continue
+            raw_stroke = text_style_value(r_node, parent_map, stylesheet_rules, "stroke")
+            sw = parse_float(text_style_value(r_node, parent_map, stylesheet_rules, "stroke-width"), 1.0)
+            s_rgba = parse_rgb_color(raw_stroke, custom_properties)
+            if sw <= 6.0 and is_high_luma_yellow(s_rgba):
+                bg_luma = _effective_bg_luma((rx + rw / 2.0, ry + rh / 2.0), r_z, bg_rects)
+                if bg_luma > 0.78:
+                    W("LOW_CONTRAST_YELLOW_ON_LIGHT",
+                      f"Low-contrast yellow thin border on rect_{r_idx} over bright background",
+                      target=f"rect_{r_idx}",
+                      hint="亮底上禁用淡黄细描边；请改用深色描边或加深底板对比度。")
+
+        stroke_counters = {}
+        for node in root.iter():
+            tag = node.tag.split("}")[-1]
+            if tag not in ("line", "path", "polyline", "polygon", "circle", "ellipse"):
+                continue
+            if is_in_non_rendering_container(node, parent_map):
+                continue
+            stroke_counters[tag] = stroke_counters.get(tag, 0) + 1
+            el_target = f"{tag}_{stroke_counters[tag]}"
+            raw_stroke = text_style_value(node, parent_map, stylesheet_rules, "stroke")
+            s_rgba = parse_rgb_color(raw_stroke, custom_properties)
+            if not is_high_luma_yellow(s_rgba):
+                continue
+            _, _, sx, sy = get_accumulated_transform(node, parent_map)
+            sw = parse_float(text_style_value(node, parent_map, stylesheet_rules, "stroke-width"), 1.0) * min(sx, sy)
+            if sw > 6.0:
+                continue
+            pt = _shape_sample_point(node, parent_map)
+            bg_luma = _effective_bg_luma(pt, dom_order.get(node, 0), bg_rects)
+            if bg_luma > 0.78:
+                W("LOW_CONTRAST_YELLOW_ON_LIGHT",
+                  f"Low-contrast high-luminance yellow thin stroke ({el_target}) on bright background "
+                  f"(bg luma {bg_luma:.2f}, fg luma {srgb_luma(s_rgba):.2f})",
+                  target=el_target,
+                  detail={"fg_color": resolve_var_string(str(raw_stroke), custom_properties),
+                          "fg_luma": round(srgb_luma(s_rgba), 3), "bg_luma": round(bg_luma, 3)},
+                  hint="亮底上禁用淡黄细线条；请改用深色描边或高对比强调色。")
 
     # ── Nothing may leave the canvas: rect, image, and text alike ──
     for rect_node in visible_rect_nodes:
@@ -928,7 +970,7 @@ def validate_file(path, page_mode=DEFAULT_MODE, margin=MARGIN, quick_mode=False,
               f"<image> at ({x:.0f},{y:.0f}) {w:.0f}x{h:.0f} extends beyond canvas",
               target="svg_structure", detail=box_to_dict(ibox))
     for idx, node in enumerate(text_nodes, 1):
-        tbox = estimate_text_box(node, parent_map, stylesheet_rules)
+        tbox = estimate_text_box(node, parent_map, stylesheet_rules, custom_properties)
         if tbox[2] > 0 and outside_canvas(tbox, frame=frame):
             x, y, w, h = tbox
             snippet = "".join(node.itertext()).strip()[:30]
@@ -969,8 +1011,6 @@ def validate_file(path, page_mode=DEFAULT_MODE, margin=MARGIN, quick_mode=False,
     return {
         "file": str(path),
         "page_mode": page_mode,
-        "route": route,
-        "skipped_rules": skipped,
         "status": status,
         "summary": {"errors": len(errors), "warnings": len(warnings), "infos": len(infos)},
         "issues": all_issues,
@@ -997,10 +1037,6 @@ def main():
     parser.add_argument("--file", default="", help="Single SVG file to validate (alternative to svg_dir)")
     parser.add_argument("--page-mode", default=DEFAULT_MODE, choices=sorted(MODE_FLOOR),
                         help="Reading mode for this page: 讲 (projected) or 读 (read up close)")
-    parser.add_argument("--route", default="auto", choices=["auto", *ROUTES],
-                        help="Exit route: slides runs every check, video runs only the half both exits share "
-                             "(default: read the route from the project state)")
-    parser.add_argument("--fidelity-template", default="", help="Optional reviewed fidelity template_registry.json")
     parser.add_argument("--self-check", action="store_true",
                         help="Skip text-overlap estimation; only hard conversion errors")
     args = parser.parse_args()
@@ -1014,7 +1050,7 @@ def main():
                                                             f"Not a valid SVG file: {svg_path}")]}]},
                              ensure_ascii=False, indent=2))
             return 1
-        svg_files, manifest_data = [svg_path], None
+        svg_files = [svg_path]
     else:
         svg_path = Path(args.svg_dir)
         svg_files = select_svg_files(svg_path, None)
@@ -1026,7 +1062,6 @@ def main():
                          ensure_ascii=False, indent=2))
         return 1
 
-    route_value, route_source = resolve_route(args.route, svg_files[0])
     if (args.width is None) != (args.height is None):
         parser.error("--width and --height must be supplied together")
     try:
@@ -1035,111 +1070,8 @@ def main():
         parser.error(str(exc))
 
     reports = [validate_file(f, page_mode=args.page_mode, margin=args.margin,
-                             quick_mode=args.self_check, route=route_value, frame=frame)
+                             quick_mode=args.self_check, frame=frame)
                for f in svg_files]
-
-    skipped = skipped_rules_for_route(route_value)
-
-    if args.fidelity_template and route_value == "video":
-        # 视频出口不套模板库；显式给了也只是把跳过的原因写清楚，不静默忽略。
-        reports[-1]["issues"].append(issue(
-            "info", "FIDELITY_TEMPLATE_SKIPPED",
-            "fidelity template was given but this project's route is video; the strict-template checks do not run"))
-        reports[-1]["summary"]["infos"] += 1
-        if reports[-1]["status"] == "pass":
-            reports[-1]["status"] = "warning"
-    elif args.fidelity_template:
-        try:
-            fidelity_path = Path(args.fidelity_template).resolve()
-            template = json.loads(fidelity_path.read_text(encoding="utf-8"))
-            layouts = template.get("layouts", {})
-            component_map = {item.get("component_id"): item for item in template.get("components", [])
-                             if isinstance(item, dict)}
-            strict_components = template.get("schema") == "planner.fidelity-template.v2"
-
-            def fail(report, code, message, page_key):
-                report["issues"].append(issue("error", code, message, target=page_key))
-                report["summary"]["errors"] += 1
-                report["status"] = "fail"
-
-            for report in reports:
-                page_key = Path(report["file"]).stem
-                root = ET.parse(report["file"]).getroot()
-                layout_id = root.attrib.get("data-layout-id", "")
-                if not layout_id:
-                    fail(report, "FIDELITY_LAYOUT_NOT_DECLARED",
-                         "SVG does not declare data-layout-id", page_key)
-                    continue
-                layout = layouts.get(layout_id)
-                if layout is None:
-                    fail(report, "UNKNOWN_FIDELITY_LAYOUT",
-                         f"SVG declares an unknown fidelity layout: {layout_id}", page_key)
-                    continue
-                canvas_file = layout.get("canvas_file", "")
-                if strict_components and not canvas_file:
-                    fail(report, "FIDELITY_CANVAS_NOT_BOUND",
-                         f"Layout {layout_id} does not declare canvas_file", page_key)
-                elif canvas_file:
-                    canvas_path = fidelity_path.parent / canvas_file
-                    if not canvas_path.is_file():
-                        fail(report, "FIDELITY_CANVAS_MISSING",
-                             f"Layout canvas is missing: {canvas_file}", page_key)
-                    else:
-                        # 这个 canvas 是哪一代的形状，页面必须说自己用的是同一代——
-                        # 不对着一个版本号比较，旧页面在新 canvas 上会被当成「没改锁层」。
-                        canvas_version = ET.parse(canvas_path).getroot().attrib.get(
-                            "data-template-canvas-version", "")
-                        page_version_declared = root.attrib.get("data-template-canvas-version", "")
-                        if not page_version_declared:
-                            fail(report, "FIDELITY_CANVAS_VERSION_MISSING",
-                                 f"SVG does not declare data-template-canvas-version; canvas {layout_id} is "
-                                 f"version {canvas_version or TEMPLATE_CANVAS_VERSION}", page_key)
-                        elif page_version_declared != canvas_version:
-                            fail(report, "FIDELITY_CANVAS_VERSION_MISMATCH",
-                                 f"SVG was built from canvas version {page_version_declared}, but {layout_id} "
-                                 f"is version {canvas_version}", page_key)
-                        expected_lock = layout.get("locked_sha256", "")
-                        try:
-                            canvas_lock = locked_sha256(canvas_path)
-                            page_lock = locked_sha256(Path(report["file"]))
-                        except ValueError as exc:
-                            fail(report, "FIDELITY_LOCKED_LAYER_MISSING", str(exc), page_key)
-                            continue
-                        if not expected_lock or canvas_lock != expected_lock:
-                            fail(report, "FIDELITY_CANVAS_INTEGRITY_ERROR",
-                                 f"Layout canvas lock hash is stale for {layout_id}", page_key)
-                        elif page_lock != expected_lock:
-                            fail(report, "FIDELITY_LOCKED_LAYER_MISMATCH",
-                                 f"SVG changed the locked layer of canvas {layout_id}", page_key)
-                used_nodes = {}
-                for node in root.iter():
-                    component_id = node.attrib.get("data-template-component")
-                    if component_id:
-                        used_nodes.setdefault(component_id, []).append(node)
-                used = set(used_nodes)
-                for component_id in sorted(used - set(component_map)):
-                    fail(report, "UNKNOWN_FIDELITY_COMPONENT",
-                         f"SVG uses unknown template component {component_id}", page_key)
-                for component_id in layout.get("required_components", []):
-                    if component_id not in used:
-                        fail(report, "REQUIRED_FIDELITY_COMPONENT_MISSING",
-                             f"Layout {layout_id} requires template component {component_id}", page_key)
-                if strict_components:
-                    for component_id, nodes in used_nodes.items():
-                        component = component_map.get(component_id)
-                        if not component:
-                            continue
-                        if component.get("geometry_policy", "fixed") == "fixed" and len(nodes) != 1:
-                            fail(report, "FIDELITY_FIXED_COMPONENT_DUPLICATED",
-                                 f"Fixed template component {component_id} must appear exactly once", page_key)
-                        for node in nodes:
-                            for code, message in fidelity_component_node_errors(component, node):
-                                fail(report, code, message, page_key)
-        except Exception as exc:
-            reports[-1]["issues"].append(issue("error", "INVALID_FIDELITY_TEMPLATE", str(exc),
-                                              target="fidelity_template"))
-            reports[-1]["summary"]["errors"] += 1
-            reports[-1]["status"] = "fail"
 
     total_errors = sum(r["summary"]["errors"] for r in reports)
     total_warnings = sum(r["summary"]["warnings"] for r in reports)
@@ -1148,10 +1080,7 @@ def main():
 
     summary = {
         "status": agg_status,
-        "route": route_value,
-        "route_source": route_source,
         "summary": {"errors": total_errors, "warnings": total_warnings, "infos": total_infos},
-        "skipped_rules": skipped,
         "reports": reports,
     }
 

@@ -1,28 +1,23 @@
 #!/usr/bin/env python3
-"""Generate the template review page using the unified review workbench.
+"""Generate the template review page using the unified modular review workbench.
 
-模板审阅复用 `assets/review/review.html` 工作台组件，保持与页面审阅一致的
+模板审阅复用 `assets/review/shell.html` 共享底座与模板审阅控制器，保持与页面审阅一致的
 左侧缩略图轨、中央 SVG 预览、右侧反馈与处理决定、顶部工具栏与 DSH 设计令牌，
 实现统一的人工审阅体验。
 """
 import argparse
 import html
 import json
-import re
 import shlex
-import subprocess
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from lib.review_html_builder import build_review_html
 from project_state import PROJECT, TEMPLATE_REVIEW_SNAPSHOT, sha, template_version, write
-from review_surface import resolve_module
 
 ET.register_namespace('', 'http://www.w3.org/2000/svg')
 ET.register_namespace('xlink', 'http://www.w3.org/1999/xlink')
-
-MEDIA_PREFIX = '_internal/00_project/template_media/'
-VISUALS_PREFIX = '_internal/00_project/template_visuals/'
 
 
 def load(path):
@@ -36,22 +31,25 @@ def esc(value):
     return html.escape(str(value or ""), quote=True)
 
 
-MEDIA_HREF = re.compile(r"""(xlink:href|href)\s*=\s*(["'])(?:\.\./\.\./template_media/)([^"']+)\2""")
-IMAGE_TAG = re.compile(r"<image\b[^>]*>")
+_HIT_TEST_TAGS = frozenset({'text', 'rect', 'image', 'path', 'polygon', 'circle', 'ellipse', 'line', 'polyline'})
+_NON_RENDER_CONTAINERS = frozenset({'defs', 'clipPath', 'mask', 'pattern', 'marker', 'symbol'})
 
 
-def inline_canvas(path):
-    """把 canvas SVG 内联进页面，并把里面的素材引用改成相对地址。"""
-    text = MEDIA_HREF.sub(lambda m: f'{m.group(1)}={m.group(2)}{MEDIA_PREFIX}{m.group(3)}{m.group(2)}',
-                          path.read_text(encoding="utf-8"))
+def _stamp_template_review_ids(tree):
+    counter = 0
 
-    def tag(match):
-        tag_text = match.group(0)
-        already = MEDIA_HREF.search(tag_text)
-        if not already or 'data-asset=' in tag_text:
-            return tag_text
-        return tag_text[:-1] + f' data-asset="{MEDIA_PREFIX}{already.group(3)}">'
-    return IMAGE_TAG.sub(tag, text)
+    def walk(node, inside_defs):
+        nonlocal counter
+        tag = node.tag.split('}')[-1]
+        in_defs = inside_defs or (tag in _NON_RENDER_CONTAINERS)
+        if not in_defs and tag in _HIT_TEST_TAGS:
+            counter += 1
+            rid = node.get('data-review-id') or node.get('data-workbench-id') or node.get('id') or f'tpl_{counter}'
+            node.set('data-review-id', rid)
+        for child in node:
+            walk(child, in_defs)
+
+    walk(tree, False)
 
 
 def inline_pack_canvas(root, path, tokens=''):
@@ -60,6 +58,7 @@ def inline_pack_canvas(root, path, tokens=''):
         w = tree.get('width') or '1920'
         h = tree.get('height') or '1080'
         tree.set('viewBox', f'0 0 {w} {h}')
+    _stamp_template_review_ids(tree)
     if tokens:
         # 作用域限定：将 :root 替换为 svg，避免污染外层工作台宿主 DOM
         scoped_tokens = tokens.replace(':root', 'svg')
@@ -101,18 +100,41 @@ def layout_title(identity):
 
 
 def assemble_review_html(data):
-    tpl_file = Path(__file__).resolve().parents[1] / 'assets/review/review.html'
-    template = tpl_file.read_text(encoding='utf-8')
-    tokens = (resolve_module('planners-review-core') / 'assets' / 'dsh-tokens.css').read_text(encoding='utf-8')
-    review_ui = json.loads(subprocess.check_output([
-        'node', str(resolve_module('planners-review-core') / 'scripts/review-ui.mjs')], text=True))
-    html_text = template.replace('__DSH_TOKENS__', tokens)
-    html_text = html_text.replace('__REVIEW_UI__', review_ui['css'])
-    html_text = html_text.replace('__REVIEW_UI_SCRIPT__', review_ui['script'].replace('</script', '<\\/script'))
-    tools = tpl_file.with_name('workbench-tools.js').read_text(encoding='utf-8')
-    html_text = html_text.replace('__WORKBENCH_TOOLS__', tools.replace('</script', '<\\/script'))
-    html_text = html_text.replace('__DATA__', json.dumps(data, ensure_ascii=False).replace('<', '\\u003c'))
-    return html_text
+    route = str((data or {}).get('route') or 'template')
+    return build_review_html(route, data)
+
+
+def _write_template_review_html(root, template_name, pages, layouts, package_format):
+    """Assemble and write `00_template_review.html` and its snapshot record."""
+    version = template_version(root)
+    review_id = uuid.uuid4().hex
+    data = {
+        'project': template_name,
+        'template_name': template_name,
+        'review_id': review_id,
+        'snapshot': f'{PROJECT}/{TEMPLATE_REVIEW_SNAPSHOT}',
+        'order': layouts,
+        'workbench_root': str(root),
+        'route': 'template',
+        'local_fallback_command': (
+            f'python3 {shlex.quote(str(Path(__file__).with_name("review_surface.py")))} '
+            f'{shlex.quote(str(root))} --face template'
+        ),
+        'pages': pages,
+    }
+    out = root / '00_template_review.html'
+    out.write_text(assemble_review_html(data), encoding='utf-8')
+    write(
+        root / PROJECT / TEMPLATE_REVIEW_SNAPSHOT,
+        {
+            'review_id': review_id,
+            'template_version': version,
+            'html_sha256': sha(out),
+            'layouts': layouts,
+            'package_format': package_format,
+        },
+    )
+    return out
 
 
 def generate_layout_pack_review(root, pack, tokens, declared_layouts):
@@ -150,25 +172,9 @@ def generate_layout_pack_review(root, pack, tokens, declared_layouts):
         })
     manifest = load(pack / 'manifest.json')
     template_name = manifest.get('name') or root.name
-    version = template_version(root)
-    review_id = uuid.uuid4().hex
-    data = {
-        'project': template_name,
-        'template_name': template_name,
-        'review_id': review_id,
-        'snapshot': f'{PROJECT}/{TEMPLATE_REVIEW_SNAPSHOT}',
-        'order': [page['key'] for page in pages],
-        'workbench_root': str(root),
-        'route': 'template',
-        'local_fallback_command': f'python3 {shlex.quote(str(Path(__file__).with_name("review_surface.py")))} {shlex.quote(str(root))} --face template',
-        'pages': pages,
-    }
-    out = root / '00_template_review.html'
-    out.write_text(assemble_review_html(data), encoding='utf-8')
-    write(root / PROJECT / TEMPLATE_REVIEW_SNAPSHOT,
-          {'review_id': review_id, 'template_version': version, 'html_sha256': sha(out),
-           'layouts': data['order'], 'package_format': 'four_piece_layouts'})
-    return out
+    return _write_template_review_html(
+        root, template_name, pages, [page['key'] for page in pages], 'four_piece_layouts'
+    )
 
 
 def generate_pack_review(root):
@@ -215,91 +221,7 @@ def generate_pack_review(root):
             'assets': [],
         })
 
-    version = template_version(root)
-    review_id = uuid.uuid4().hex
-    data = {
-        'project': template_name,
-        'template_name': template_name,
-        'review_id': review_id,
-        'snapshot': f'{PROJECT}/{TEMPLATE_REVIEW_SNAPSHOT}',
-        'order': layouts,
-        'workbench_root': str(root),
-        'route': 'template',
-        'local_fallback_command': f'python3 {shlex.quote(str(Path(__file__).with_name("review_surface.py")))} {shlex.quote(str(root))} --face template',
-        'pages': pages,
-    }
-
-    out = root / '00_template_review.html'
-    out.write_text(assemble_review_html(data), encoding='utf-8')
-    write(root / PROJECT / TEMPLATE_REVIEW_SNAPSHOT,
-          {'review_id': review_id, 'template_version': version, 'html_sha256': sha(out),
-           'layouts': layouts, 'package_format': 'four_piece'})
-    return out
-
-
-def generate_fidelity_review(root):
-    project = root / "_internal" / "00_project"
-    registry = load(project / "fidelity_template" / "template_registry.json")
-    profile = load(project / "template_profile.json")
-    assets = load(project / "template_asset_registry.json")
-    visual_manifest = load(project / "template_visuals" / "visual_manifest.json")
-    if not profile or not assets or not registry.get("layouts"):
-        raise SystemExit("template review requires profile, asset registry, and fidelity registry")
-
-    page_images = {int(x["page"]): x.get("image", f"page_{int(x['page']):03d}.png")
-                   for x in visual_manifest.get("pages", []) if isinstance(x, dict) and x.get("page")}
-
-    layout_ids = list(registry["layouts"])
-    template_name = profile.get("template_name") or root.name
-    pages = []
-    for index, layout_id in enumerate(layout_ids, 1):
-        layout = registry["layouts"][layout_id]
-        canvas = project / "fidelity_template" / str(layout.get("canvas_file", ""))
-        if not canvas.is_file():
-            raise SystemExit(f"missing Builder canvas: {canvas}")
-        markup = inline_canvas(canvas)
-        v = sha(canvas)[:12]
-
-        png_path = ''
-        if index in page_images and (project / "template_visuals" / page_images[index]).is_file():
-            png_path = f"{VISUALS_PREFIX}{page_images[index]}"
-
-        usage = "默认开放内容页" if layout_id == "content_base" else (
-            "仅在内容关系精确匹配时使用" if layout_id.startswith(("content_", "data_", "two_column_", "process_", "funnel_", "compare_"))
-            else "核心功能页")
-
-        pages.append({
-            'key': layout_id,
-            'title': f'{index}. {layout_id}',
-            'png': png_path,
-            'svg': canvas.relative_to(root).as_posix(),
-            'svgMarkup': markup,
-            'revision': 1,
-            'version': v,
-            'notes': f'{usage}\nRequired: {", ".join(layout.get("required_components", []))}\nOptional: {", ".join(layout.get("optional_components", []))}',
-            'assets': [],
-        })
-
-    version = template_version(root)
-    review_id = uuid.uuid4().hex
-    data = {
-        'project': template_name,
-        'template_name': template_name,
-        'review_id': review_id,
-        'snapshot': f'{PROJECT}/{TEMPLATE_REVIEW_SNAPSHOT}',
-        'order': layout_ids,
-        'workbench_root': str(root),
-        'route': 'template',
-        'local_fallback_command': f'python3 {shlex.quote(str(Path(__file__).with_name("review_surface.py")))} {shlex.quote(str(root))} --face template',
-        'pages': pages,
-    }
-
-    out = root / "00_template_review.html"
-    out.write_text(assemble_review_html(data), encoding="utf-8")
-    write(project / TEMPLATE_REVIEW_SNAPSHOT,
-          {"review_id": review_id, "template_version": version, "html_sha256": sha(out),
-           "layouts": layout_ids})
-    return out
+    return _write_template_review_html(root, template_name, pages, layouts, 'four_piece')
 
 
 def main():
@@ -307,11 +229,7 @@ def main():
     parser.add_argument("project_dir")
     args = parser.parse_args()
     root = Path(args.project_dir).resolve()
-    project = root / "_internal" / "00_project"
-    if (project / 'template_pack').is_dir():
-        print(generate_pack_review(root))
-        return
-    print(generate_fidelity_review(root))
+    print(generate_pack_review(root))
 
 
 if __name__ == "__main__":

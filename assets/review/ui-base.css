@@ -1,0 +1,109 @@
+/* Self-hosted review UI base styles (derived from planners-review-core/assets/review-ui.css). */
+:root {
+  /* 品牌色属于审阅页自己；不再重定义任何 --dsw-* 变量，避免盖掉宿主 token */
+  --review-accent: #e24b2b;
+  --review-accent-soft: #fff3ef;
+  --review-accent-line: #f0b3a4;
+  --review-accent-strong: #c2410c;
+  --review-accent-text: #b8401c;
+  --review-icon-size: 16px;
+}
+body { font-family: var(--dsw-font-family, Inter, "PingFang SC", "Noto Sans CJK SC", sans-serif); }
+header .brand-left { min-width: 0; }
+header #project { max-width: 30vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button, input, textarea, select { font-family: inherit; letter-spacing: 0; }
+* { letter-spacing: 0; }
+.review-brand { display: flex; align-items: center; gap: 0; width: 28px; min-width: 28px; font-size: 0; font-weight: 650; }
+.review-brand-mark { width: 28px; height: 28px; flex: 0 0 28px; background: var(--review-brand-image) center/contain no-repeat; }
+.review-save-state { font-size: 12px; color: #686870; }
+button:disabled { cursor: default; opacity: .45; }
+.outline-list { padding: 0; margin: 16px 0 24px; list-style: none; }
+.outline-line { display: grid; grid-template-columns: 28px 26px minmax(0,1fr) 34px; align-items: start; gap: 8px; padding: 12px 0; border-bottom: 1px solid #e5e5e8; }
+.outline-line [contenteditable] { min-height: 22px; font-size: 13px; line-height: 1.75; overflow-wrap: anywhere; }
+.outline-grip { width: 28px; height: 30px; border: 0; background: transparent; color: var(--dsw-alias-label-caption); cursor: grab; touch-action: none; }
+.outline-line { position: relative; }
+.outline-line.drop-before::before,
+.outline-line.drop-after::before {
+  content: ''; position: absolute; left: 10px; right: 44px; height: 2px; border-radius: 1px;
+  background: var(--review-accent); opacity: 0; transform: scaleX(.2); transform-origin: left center;
+  transition: transform .14s ease, opacity .14s ease; pointer-events: none;
+}
+.outline-line.drop-before::before { top: -1px; }
+.outline-line.drop-after::before { bottom: -1px; }
+.outline-line.drop-before::after,
+.outline-line.drop-after::after {
+  content: ''; position: absolute; left: 5px; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--review-accent); opacity: 0; transform: scale(.4);
+  transition: transform .14s ease, opacity .14s ease; pointer-events: none;
+}
+.outline-line.drop-before::after { top: -3px; }
+.outline-line.drop-after::after { bottom: -3px; }
+.outline-line.drop-before::before, .outline-line.drop-after::before { opacity: 1; transform: scaleX(1); }
+.outline-line.drop-before::after, .outline-line.drop-after::after { opacity: 1; transform: scale(1); }
+.outline-line.dragging { opacity: .45; }
+.outline-number { color: var(--dsw-alias-label-caption); line-height: 28px; font-size: 12px; }
+.image-inline-actions { display: inline-flex; gap: 8px; margin-top: 4px; }
+@media(max-width:600px) { .watermark, header small { display: none; } }
+
+/* Shared review-workbench language. Producers keep their own geometry. */
+.review-icon-button,
+.review-secondary-action,
+.review-primary-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  border-radius: var(--dsw-radius-xs);
+  font: inherit;
+  cursor: pointer;
+  transition: background .16s ease, border-color .16s ease, color .16s ease;
+}
+.review-icon-button {
+  width: 30px;
+  padding: 0;
+  border: 1px solid var(--line, var(--dsw-alias-border-l2));
+  background: var(--surface, var(--dsw-alias-bg-layer-1));
+}
+.review-icon-button:hover,
+.review-secondary-action:hover {
+  background: var(--review-accent-soft);
+  border-color: var(--review-accent-line);
+}
+.review-secondary-action {
+  padding: 0 11px;
+  border: 1px solid var(--line-strong, var(--dsw-alias-border-l2));
+  background: var(--surface, var(--dsw-alias-bg-layer-1));
+}
+.review-primary-action {
+  padding: 0 12px;
+  border: 1px solid var(--review-accent-strong);
+  color: var(--dsw-alias-label-primary-foreground, #fff);
+  background: var(--review-accent-strong);
+}
+.review-primary-action:hover { background: #9a3412; border-color: #9a3412; }
+.review-icon {
+  width: var(--review-icon-size);
+  height: var(--review-icon-size);
+  flex: 0 0 var(--review-icon-size);
+  display: inline-block;
+  font-size: 16px;
+  line-height: 1;
+  text-align: center;
+}
+.review-save-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--review-accent);
+}
+
+/* Keep inspector controls on one visual baseline in narrow DSH panes. */
+.feedback-actions button,
+.inspector-actions button {
+  box-sizing: border-box;
+  min-height: 42px;
+  line-height: 1.25;
+}
+.feedback-actions .primary { padding-inline: 12px; }
+.inspector-actions { align-items: stretch; }

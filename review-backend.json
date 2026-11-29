@@ -4,6 +4,6 @@
   "runner": "python3",
   "entry": "scripts/workbench_store.py",
   "args": ["--command-json", "--browser"],
-  "model_only_routes": ["checkout", "resolve", "add_page", "delete_page"],
+  "model_only_routes": ["save_model", "add_page", "delete_page", "checkout", "resolve"],
   "max_input_bytes": 16777216
 }

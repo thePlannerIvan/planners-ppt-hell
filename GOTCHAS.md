@@ -8,8 +8,8 @@
 
 ### G-36 模板升级不传到已有项目，也不重载已打开的页面
 
-- **module**：`scripts/generate_review_html.py`（`make_review`／`template_fingerprint`）＋ 宿主（`dsh-review-dock`／`serve-review.mjs` 的 `watch`）
-- **现象**：模板（`assets/review/review.html`）加新能力之后，已审阅项目里的 `02_visual_review.html` 还是旧的；而且侧栏里**已经打开**的那份页面照旧跑旧代码，看不出模板换过。
+- **module**：`scripts/generate_review_html.py`（`make_review`／`template_fingerprint`）＋ 前端源码（`assets/review/`）＋ 宿主（`dsh-review-dock`／`serve-review.mjs` 的 `watch`）
+- **现象**：工作台模板或源码更新之后，已审阅项目里的 `02_visual_review.html` 还是旧的；而且侧栏里**已经打开**的那份页面照旧跑旧代码，看不出页面换过。
 - **原因**：两层。① 页面按项目生成一次，重出闸门（快照 `template_sha256` vs 当前 `template_fingerprint()`）只在 `review` 被调用时才算；② 宿主 watch 的是 `snapshot.json`（数据）而不是入口 HTML。
 - **行为修正**：**不改（作者 2026-10-07 决定，只记档）**。模板升级后，谁用到哪个项目就在那个项目跑一次 `review`（闸门会重出），页面若已打开则点一下「重新加载」。副作用：重出会换 `review_id`，旧提交原件仍在 `history/round-NN.json`。
 - **证据**：2026-10-07 实测——跑一次 `review --surface-only` 后页面能力与快照指纹同步更新；宿主 surface 只声明 `watch: ["snapshot.json"]`。

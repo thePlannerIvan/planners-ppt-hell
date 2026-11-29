@@ -1,0 +1,280 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>整套 PPT 审阅工作台</title>
+<style>
+__DSH_TOKENS__
+__UI_BASE_CSS__
+__WORKBENCH_CSS__
+</style>
+
+<header>
+  <div class="brand-left">
+    <span class="review-brand" aria-label="审阅工作台"><span class="review-brand-mark" aria-hidden="true"></span><span aria-hidden="true">Logics</span></span>
+    <b id="project"></b>
+    <span id="headerSlideTitle" class="header-slide-title"></span>
+    <span id="pageStatus" class="header-status"></span>
+    <button id="retrySave" class="review-secondary-action" onclick="retryAutosave()" hidden>重试保存</button>
+  </div>
+  <div class="status-pills">
+    <p id="bridgeState">正在连接审阅宿主…</p>
+    <p id="pulseState">变化戳：还没收到</p>
+    <small>Planner’s PPT Hell · 阿祖不看 TVC · demyth.info</small>
+  </div>
+</header>
+
+<div class="ppt-toolbar">
+  <div class="toolbar-group">
+    <button id="modeSelect" class="tool-mode active" onclick="setMode('select')" title="选择元素（快捷键 V）" aria-pressed="true"><span data-review-icon="MousePointer2"></span><span>选择</span></button>
+    <button id="mark" class="tool-mode" onclick="startRegion()" title="区域批注（快捷键 M）" aria-pressed="false"><span data-review-icon="SquareDashed"></span><span>批注</span></button>
+  </div>
+  <button id="findToggle" class="review-icon-button" onclick="toggleFind()" title="查找与替换" aria-label="查找与替换" aria-expanded="false" aria-controls="findPanel"><span data-review-icon="Search"></span></button>
+  <button id="undoEditBtn" class="review-icon-button" onclick="undoLastSvgEdit()" disabled title="撤销本页上一次编辑 (Cmd/Ctrl+Z)" aria-label="撤销本页上一次编辑"><span data-review-icon="Undo2"></span></button>
+  <button id="redoEditBtn" class="review-icon-button" onclick="redoLastSvgEdit()" disabled title="重做本页上一次编辑 (Cmd/Ctrl+Shift+Z)" aria-label="重做本页上一次编辑"><span data-review-icon="Redo2"></span></button>
+  <div class="toolbar-group" id="templateTools">
+    <button id="deckTemplateBtn" class="tool-mode" onclick="openTemplateGallery()" title="选择整套模板"><svg class="toolbar-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15.5V5.5A1.5 1.5 0 0 1 4.5 4H14"/><rect x="7" y="8" width="14" height="11" rx="1.5"/><path d="M7 12h14"/><path d="M10 15.5h5"/></svg><span>模板</span><small id="deckTemplateBadge" class="toolbar-badge" hidden></small></button>
+    <button id="pageLayoutBtn" class="tool-mode" onclick="openLayoutGallery()" title="本页参考版式"><svg class="toolbar-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/><rect x="6.5" y="12" width="11" height="4.5" rx="1"/></svg><span>版式</span><small id="pageLayoutBadge" class="toolbar-badge" hidden></small></button>
+  </div>
+  <span class="toolbar-spacer"></span>
+  <details class="version-menu" id="versionMenu">
+    <summary title="页面版本"><span data-review-icon="History"></span><span>版本</span></summary>
+    <div class="version-controls">
+      <button id="compare" class="review-secondary-action" onclick="togglePrevious()" disabled><span>查看修改前</span></button>
+      <select id="historyRevision" aria-label="页面版本历史" onchange="previewHistoricalVersion(this.value)"></select>
+      <button id="restoreRevision" class="review-secondary-action" onclick="confirmHistoricalRestore()" disabled><span data-review-icon="Undo2"></span><span>恢复版本</span></button>
+      <button id="resetEditsBtn" class="review-secondary-action" onclick="resetPageSvgEdits()" hidden>还原本轮微调</button>
+    </div>
+  </details>
+  <button id="togglePanel" class="review-icon-button" onclick="togglePanel()" title="收起反馈侧栏" aria-label="收起反馈侧栏" aria-expanded="true" aria-controls="reviewPanel"><span data-review-icon="PanelRightClose"></span></button>
+</div>
+
+<div id="findPanel" class="find-panel" hidden>
+  <div class="find-controls">
+    <input id="findQuery" type="search" placeholder="查找文字" aria-label="查找文字">
+    <select id="findScope" aria-label="查找范围"><option value="page">当前页</option><option value="deck">整套</option></select>
+    <span id="findCount" role="status">0 处匹配</span>
+    <button id="findPrev" class="review-icon-button" onclick="goFindMatch(-1)" title="上一个匹配" aria-label="上一个匹配"><span data-review-icon="ChevronUp"></span></button>
+    <button id="findNext" class="review-icon-button" onclick="goFindMatch(1)" title="下一个匹配" aria-label="下一个匹配"><span data-review-icon="ChevronDown"></span></button>
+  </div>
+  <div class="find-controls">
+    <input id="replaceValue" placeholder="替换为" aria-label="替换为">
+    <button id="replaceOne" class="review-secondary-action" onclick="replaceMatches()">替换</button>
+    <button id="replaceAll" class="review-secondary-action" onclick="confirmReplaceAll()">全部替换</button>
+    <button id="undoReplace" class="review-icon-button" onclick="undoReplaceBatch()" disabled title="撤销上次替换" aria-label="撤销上次替换"><span data-review-icon="Undo2"></span></button>
+  </div>
+  <button class="review-icon-button" onclick="toggleFind(false)" title="关闭查找" aria-label="关闭查找"><span data-review-icon="X"></span></button>
+</div>
+
+<div class="micro-edit-bar" id="microEditBar" role="toolbar" aria-label="元素编辑">
+    <span id="selectedBadge" class="sr-only"></span>
+    <span id="editHint" class="sr-only"></span>
+    <span id="posDeltaBadge" class="sr-only">Δx: 0, Δy: 0</span>
+    <span id="multiSelectBadge" class="multi-select-badge" hidden title="已选中元素数量"></span>
+    <button id="fontDecBtn" class="compact-btn" onclick="stepFontSize(-2)" disabled title="减小字号" aria-label="减小字号">A-</button>
+    <input id="fontSizeLabel" type="number" min="6" max="400" step="1" disabled aria-label="字号" title="字号">
+    <button id="fontIncBtn" class="compact-btn" onclick="stepFontSize(2)" disabled title="增大字号" aria-label="增大字号">A+</button>
+    <button id="fontBoldBtn" class="review-icon-button" onclick="toggleBoldSelected()" disabled title="加粗切换" aria-label="加粗切换" aria-pressed="false"><span data-review-icon="Bold"></span></button>
+    <button id="textColorBtn" class="review-icon-button" onclick="toggleColorPopover()" disabled title="文字颜色" aria-label="文字颜色" aria-expanded="false"><span class="color-swatch-dot" id="textColorDot"></span></button>
+    <button id="imgReplaceBtn" class="review-icon-button" onclick="triggerCanvasImageReplace()" disabled title="替换图片" aria-label="替换图片"><span data-review-icon="Image"></span></button>
+    <button id="imgFitToggleBtn" class="review-icon-button" onclick="toggleSelectedImageFit()" disabled title="切换完整显示 / 裁满" aria-label="切换完整显示 / 裁满" aria-pressed="false"><span data-review-icon="Maximize2"></span></button>
+    <button id="commentElBtn" class="review-icon-button" onclick="commentOnSelected()" disabled title="批注选中项" aria-label="批注选中项"><span data-review-icon="MessageSquare"></span></button>
+    <button id="deleteElBtn" class="review-icon-button" onclick="deleteSelectedSvgElement()" disabled title="删除选中项（快捷键：Delete / Backspace）" aria-label="删除选中项"><span data-review-icon="Trash2"></span></button>
+    <input id="canvasImageFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+    <div id="colorPalettePopover" class="color-palette-popover" hidden role="listbox" aria-label="色板快选"></div>
+</div>
+
+<div class="workspace">
+  <nav class="rail" id="rail"></nav>
+
+  <section class="stage">
+    <div class="stage-head">
+      <h2 id="title"></h2>
+    </div>
+    <div id="staleNote" hidden style="width:100%;margin:0 0 8px;padding:8px 12px;border-radius:6px;background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-state-warn-label);font-size:13px;line-height:1.4"></div>
+    <div id="historyReadonlyBanner" class="history-readonly-banner" hidden role="status">
+      <span id="historyReadonlyText">正在预览历史版本（只读）</span>
+      <div class="history-banner-actions">
+        <button type="button" id="historyBackBtn" class="review-secondary-action" onclick="returnToCurrentRevision()">返回当前</button>
+        <button type="button" id="historyRestoreBtn" class="review-primary-action" onclick="confirmHistoricalRestore()">恢复此版</button>
+      </div>
+    </div>
+    <div class="preview" id="preview">
+      <i id="snapX" hidden aria-hidden="true" style="position:absolute;pointer-events:none;z-index:12;top:0;bottom:0;border-left:1px solid var(--dsw-static-blue-500)"></i>
+      <i id="snapY" hidden aria-hidden="true" style="position:absolute;pointer-events:none;z-index:12;left:0;right:0;border-top:1px solid var(--dsw-static-blue-500)"></i>
+      <img id="slide" draggable="false" alt="当前幻灯片">
+      <div id="previewMissing" class="preview-missing" hidden>预览还没生成<span>刷新工作台，或让模型重出这一页</span></div>
+      <div id="svgStageWrap" class="svg-stage-wrap"></div>
+      <textarea id="inlineCanvasEditor" class="inline-canvas-editor" hidden spellcheck="false" aria-label="原地编辑文字"></textarea>
+      <div id="elHighlightBox" class="el-highlight-box" hidden>
+        <span class="el-resize-handle" data-corner="nw" hidden></span>
+        <span class="el-resize-handle" data-corner="ne" hidden></span>
+        <span class="el-resize-handle" data-corner="sw" hidden></span>
+        <span class="el-resize-handle" data-corner="se" hidden></span>
+      </div>
+      <div id="marqueeBox" class="marquee-box" hidden></div>
+      <div id="regionOverlay" class="region-overlay"></div>
+      <div id="selection" class="box" hidden></div>
+    </div>
+  </section>
+
+  <aside class="panel" id="reviewPanel">
+<section id="layoutGalleryPanel" class="layout-panel" aria-label="本页版式" hidden>
+  <div class="gallery-head"><h2 id="layoutGalleryTitle">本页版式</h2><button class="review-icon-button" onclick="closeGallery('layout')" aria-label="关闭"><span data-review-icon="X"></span></button></div>
+  <p class="gallery-hint" id="layoutGalleryHint">版式只作参考：模型按它组织页面，不会为套骨架删掉这页的主张和证据。</p>
+  <div class="gallery-search"><input id="layoutSearch" type="search" placeholder="搜索版式名称" aria-label="搜索版式名称"></div>
+  <div id="layoutGalleryGrid" class="gallery-grid"></div>
+  <div class="gallery-foot"><button class="review-secondary-action" onclick="resetLayoutChoice()">保持当前版式</button><button class="review-secondary-action" onclick="closeGallery('layout')">关闭</button></div>
+</section>
+
+    <div id="feedbackGroup" class="panel-group panel-feedback-group">
+      <div class="panel-group-head">
+        <span id="feedbackGroupTitle">给模型的修改意见</span>
+        <small class="panel-badge panel-badge-submit">提交后执行</small>
+      </div>
+      <h3 id="annotationHeading" hidden><span>空间批注</span><small class="muted" id="regionCountHint"></small></h3>
+      <div id="regions"></div>
+
+      <div class="feedback-head-row">
+        <h3 id="feedbackHeading">修改意见</h3>
+        <button type="button" id="attachRefBtn" class="review-icon-button attach-ref-btn" title="附参考图（点击、拖入或粘贴图片）" aria-label="附参考图"><span data-review-icon="Paperclip"></span></button>
+        <input id="newFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+      </div>
+      <div id="templateDecisionSection" hidden style="margin-bottom:8px">
+        <div style="font-weight:600;font-size:12px;margin-bottom:4px;color:var(--dsw-alias-label-secondary)">此版式处理决定</div>
+        <div class="tools" id="templateDecisionButtons" style="display:flex;gap:6px">
+          <button type="button" class="tool-mode active" id="btnDecisionPass" onclick="setTemplateDecision('pass')" style="flex:1">通过</button>
+          <button type="button" class="tool-mode" id="btnDecisionRevise" onclick="setTemplateDecision('revise')" style="flex:1">返修</button>
+          <button type="button" class="tool-mode" id="btnDecisionDiscard" onclick="setTemplateDecision('discard')" style="flex:1">舍弃</button>
+        </div>
+      </div>
+      <div id="feedbackComposer" class="feedback-composer">
+        <textarea id="feedback" placeholder="填写本页修改意见…（可直接拖入或粘贴参考图）"></textarea>
+        <div id="refAttachments" class="ref-chips" hidden></div>
+      </div>
+
+      <p id="taskState" class="muted" role="status"></p>
+      <details id="pendingTaskSection" class="panel-section" open hidden><summary>已提交 <span id="pendingCount"></span></summary><div id="pendingTasks"></div></details>
+      <details id="historySection" class="panel-section" hidden><summary>历史反馈 <span id="historyCount"></span></summary><div id="feedbackHistory"></div></details>
+    </div>
+
+    <div id="notesGroup" class="panel-group panel-notes-group">
+      <details class="panel-section notes-section">
+        <summary><span>页面备注</span><small class="panel-badge panel-badge-autosave">自动保存</small></summary>
+        <p class="notes-hint">仅作本页随手备忘，实时自动保存，不会触发 AI 重绘。</p>
+        <textarea id="notes" aria-label="页面备注" placeholder="记录仅给自己看的本页备注…"></textarea>
+      </details>
+    </div>
+  </aside>
+</div>
+
+<section id="templateSelectView" class="template-select-view" aria-label="版式家族选择" hidden>
+  <div class="template-select-bar">
+    <div class="template-select-bar-left">
+      <span id="selectSummary" class="template-select-summary" role="status"></span>
+      <div class="template-select-search-wrap">
+        <span data-review-icon="Search" aria-hidden="true"></span>
+        <input id="selectSearch" type="search" placeholder="筛选版式家族、用途或页码…" aria-label="筛选版式家族">
+      </div>
+    </div>
+    <div class="template-select-bar-right">
+      <div class="toolbar-group select-view-tabs" role="group" aria-label="卡片预览模式">
+        <button type="button" class="tool-mode active" data-preview-mode="both" aria-pressed="true">并排</button>
+        <button type="button" class="tool-mode" data-preview-mode="source" aria-pressed="false">源页</button>
+        <button type="button" class="tool-mode" data-preview-mode="skeleton" aria-pressed="false">骨架</button>
+      </div>
+      <button type="button" id="selectAllBtn" class="review-secondary-action">全选</button>
+      <button type="button" id="invertSelectBtn" class="review-secondary-action">反选</button>
+    </div>
+  </div>
+  <div id="templateSelectGrid" class="template-select-grid" role="list"></div>
+  <p id="templateSelectEmpty" class="template-select-empty" hidden>没有匹配的版式家族</p>
+</section>
+
+<footer>
+  <div class="tools">
+    <button id="pagePrev" class="review-secondary-action" onclick="go(-1)" title="上一页" aria-label="上一页"><span data-review-icon="ChevronUp"></span><span>上一页</span></button>
+    <button id="pageNext" class="review-secondary-action" onclick="go(1)" title="下一页" aria-label="下一页"><span>下一页</span><span data-review-icon="ChevronDown"></span></button>
+    <button id="reload" class="review-icon-button" onclick="askReload()" title="保存并同步最新页面" aria-label="刷新工作台"><span data-review-icon="RefreshCw"></span></button>
+    <button id="localFallback" onclick="showLocalFallback()" hidden>本地工作台</button>
+  </div>
+  <span class="footer-spacer"></span>
+  <div class="footer-actions">
+    <button id="exportOutput" class="review-secondary-action" onclick="exportWorkbench()"><span data-review-icon="Download"></span><span id="exportLabel">导出 PPT</span></button>
+    <button id="pageDispatch" class="review-secondary-action" onclick="dispatchFeedback('page')" hidden><span data-review-icon="MessageSquare"></span><span>修改本页</span></button>
+    <button id="deckDispatch" class="review-primary-action" onclick="showSubmit()"><span data-review-icon="Send"></span><span id="deckDispatchLabel">提交整套修改</span></button>
+  </div>
+</footer>
+<span id="message" role="status" aria-live="polite"></span>
+
+<dialog id="replaceDialog">
+  <h2>全部替换</h2><p id="replaceSummary"></p>
+  <div class="tools"><button id="confirmReplaceAll" class="review-primary-action" onclick="replaceMatches(true)">确认替换</button><button class="review-secondary-action" onclick="document.querySelector('#replaceDialog').close()">取消</button></div>
+</dialog>
+<dialog id="restoreDialog">
+  <h2>恢复页面版本</h2><p>恢复为所选版本，当前版本仍保留在历史中。</p>
+  <div class="tools"><button class="review-primary-action" onclick="document.querySelector('#restoreDialog').close();restoreHistoricalRevision()">恢复</button><button class="review-secondary-action" onclick="document.querySelector('#restoreDialog').close()">取消</button></div>
+</dialog>
+
+<dialog id="submitDialog">
+  <h2 id="submitDialogTitle">整套修改任务</h2>
+  <p id="stats"></p>
+  <div id="templateNameSection" hidden style="margin-bottom:8px">
+    <label for="templateNameInput" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:var(--dsw-alias-label-secondary)">模板名称（全部通过时必填）</label>
+    <input id="templateNameInput" style="width:100%;height:32px;padding:0 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)" placeholder="例如：Allianz Trade 规范模板">
+  </div>
+  <textarea id="overall" placeholder="整套补充意见（可选）"></textarea>
+  <div class="tools">
+    <button id="submitBatchBtn" class="primary" onclick="submitBatch()">提交整套修改任务</button>
+    <button onclick="document.querySelector('#submitDialog').close()">返回</button>
+  </div>
+  <p id="submitMessage"></p>
+</dialog>
+
+<dialog id="templateGalleryDialog" class="gallery-dialog" aria-label="整套模板">
+  <div class="gallery-head"><h2>整套模板</h2><button class="review-icon-button" onclick="closeGallery('template')" aria-label="关闭"><span data-review-icon="X"></span></button></div>
+  <p class="gallery-hint">选定后作为整套方案提交。已有页面不会立刻重排；只有逐页指定了版式的页，模型才按参考改。</p>
+  <div id="templateGalleryGrid" class="gallery-grid"></div>
+  <div class="gallery-foot"><button class="review-secondary-action" onclick="resetTemplateChoice()">保持当前模板</button><button class="review-secondary-action" onclick="closeGallery('template')">关闭</button></div>
+</dialog>
+
+<dialog id="reloadDialog">
+  <h2>刷新会丢掉这些还没保存的东西</h2>
+  <p>这个宿主不支持草稿，刷新之后下面这些不会自己回来。</p>
+  <pre id="reloadWhat" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+  <div class="tools">
+    <button class="primary" onclick="location.reload()">仍然刷新</button>
+    <button onclick="document.querySelector('#reloadDialog').close()">返回</button>
+  </div>
+</dialog>
+<dialog id="fallbackDialog">
+  <h2>同一项目的本地工作台</h2>
+  <p>当前宿主不支持持久保存命令，改动尚未保存。请启动同一项目的本地工作台；不要新建或复制项目。</p>
+  <pre id="fallbackCommand" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+  <button onclick="document.querySelector('#fallbackDialog').close()">返回</button>
+</dialog>
+<dialog id="exportDialog">
+  <h2>输出快照</h2>
+  <p id="exportState" role="status"></p>
+  <p class="export-path-row"><small class="muted">快照位置：</small><code id="exportPath"></code></p>
+  <details id="exportCommandDetails">
+    <summary>高级：手动导出命令</summary>
+    <pre id="exportCommand" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+  </details>
+  <div class="tools" style="margin-top:12px"><button class="review-secondary-action" onclick="document.querySelector('#exportDialog').close()">返回</button></div>
+</dialog>
+
+<div id="regionDialog" class="region-popover" role="dialog" aria-label="添加批注" hidden>
+  <h3 id="regionDialogTitle">修改意见</h3>
+  <div id="regionHitInfo" class="region-hit-hint" hidden></div>
+  <textarea id="regionNote" placeholder="写清这处需要怎么改…"></textarea>
+  <label id="regionRewriteLabel" hidden><input id="allowRewrite" type="checkbox"><span id="regionRewriteText">允许模型改写选中文字</span></label>
+  <div class="tools">
+    <button id="regionSaveBtn" class="review-primary-action" onclick="saveRegion()">添加批注</button>
+    <button id="regionDeleteBtn" class="review-secondary-action" onclick="deleteEditingRegion()" hidden>删除批注</button>
+    <button class="review-secondary-action" onclick="cancelRegion()">取消</button>
+  </div>
+</div>
+
+{{REVIEW_BRIDGE}}
+<script>
+const data=__DATA__;
+let pageOrder=data.order||data.pages.map(p=>p.key);
+__SCRIPTS__
+</script></html>

@@ -15,27 +15,22 @@ import hashlib
 import json
 import re
 import shlex
-import subprocess
 import uuid
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from PIL import Image
 
+from lib.review_html_builder import build_review_html, builder_fingerprint, shell_template_path
+from lib.svg_inline_view import prepare_inline_svg
 from project_state import (PNG, REVIEW, SVG, content, images, local, read,
                            review_snapshot, sha, source_digest, versions, write)
-from review_surface import DRAFT_REL, resolve_module, write_surface
+from review_surface import DRAFT_REL, write_surface
 from template import layout_index
 from workbench_store import ensure, get_page
-from lib.svg_style_inline import expand_for_inline
 
 SNAPSHOT_REL = f'{REVIEW}/snapshot.json'
 VERSIONS_REL = f'{REVIEW}/versions'
 GALLERY_REL = f'{REVIEW}/template_gallery'
-XLINK_HREF = '{http://www.w3.org/1999/xlink}href'
-SVG_NS = 'http://www.w3.org/2000/svg'
-ET.register_namespace('', SVG_NS)
-ET.register_namespace('xlink', 'http://www.w3.org/1999/xlink')
 
 
 def asset_records(root, key):
@@ -48,108 +43,27 @@ def asset_records(root, key):
             for item in images(root, root/SVG/(key+'.svg'))]
 
 
-def prepare_inline_svg(root, key, page_record=None):
-    """Only expose store-stamped identities; isolate SVG IDs from the host DOM."""
-    record = page_record if page_record is not None else get_page(root, key)
-    svg_path = Path(record.get('svg_path') or Path(root) / SVG / f'{key}.svg')
-    try:
-        svg_root = ET.fromstring(record.get('svg') or '')
-    except ET.ParseError:
-        return ''
-    # 页内 `<style>` 与 `var(--token)` 在这里展开成字面属性，然后摘掉 `<style>` 再做 id 前缀隔离。
-    # 与 PPT 转换器共用 `lib/svg_style_inline` 的同一份实现：一个 SVG 的两个消费方看到的必须同一种效果。
-    try:
-        expand_for_inline(svg_root, raw_svg_text=record.get('svg') or '')
-    except ValueError as exc:
-        raise ValueError(f'{key}: {exc}') from exc
-
-    prefix = f'rvsvg_{key}_'
-    id_map = {}
-
-    def walk_assign(node):
-        tag = node.tag.split('}')[-1]
-        identity = node.get('data-workbench-id')
-        if identity:
-            node.set('data-review-id', identity)
-        else:
-            node.attrib.pop('data-review-id', None)
-        orig_id = node.get('id')
-        if orig_id:
-            new_id = prefix + orig_id
-            id_map[orig_id] = new_id
-            node.set('data-orig-id', orig_id)
-            node.set('id', new_id)
-        if tag == 'image':
-            href = node.get('href') or node.get(XLINK_HREF) or ''
-            if href and not href.startswith(('data:', 'http:', 'https:', '#')):
-                try:
-                    img_file = local(root, str((svg_path.parent / href).resolve()))
-                    if img_file.is_file():
-                        rel = img_file.relative_to(Path(root).resolve()).as_posix()
-                        ver = sha(img_file)[:12]
-                        node.set('data-project-rel', rel)
-                        node.set('data-project-ver', ver)
-                except Exception:
-                    pass
-        for child in node:
-            walk_assign(child)
-
-    walk_assign(svg_root)
-
-    # Rewrite url(#...) and href="#..." references to match prefixed IDs
-    if id_map:
-        url_re = re.compile(r'url\(\s*#([^)\s]+)\s*\)')
-        for node in svg_root.iter():
-            for attr, val in list(node.attrib.items()):
-                if not isinstance(val, str):
-                    continue
-                if 'url(#' in val:
-                    new_val = url_re.sub(
-                        lambda m: f'url(#{id_map.get(m.group(1), m.group(1))})', val
-                    )
-                    node.set(attr, new_val)
-                elif attr in ('href', XLINK_HREF) and val.startswith('#'):
-                    ref_id = val[1:]
-                    if ref_id in id_map:
-                        node.set(attr, '#' + id_map[ref_id])
-            if node.tag.split('}')[-1] == 'style' and node.text:
-                node.text = url_re.sub(
-                    lambda m: f'url(#{id_map.get(m.group(1), m.group(1))})', node.text
-                )
-
-    svg_root.set('data-review-page', key)
-    if not svg_root.get('viewBox'):
-        w = svg_root.get('width') or '1920'
-        h = svg_root.get('height') or '1080'
-        svg_root.set('viewBox', f'0 0 {w} {h}')
-    return ET.tostring(svg_root, encoding='unicode')
-
-
 def review_template_path():
-    """审阅页模板（本 Skill 持有的那一份）。"""
-    return Path(__file__).resolve().parents[1]/'assets/review/review.html'
+    """审阅页模板（本 Skill 持有的那一份共享底座骨架）。"""
+    return shell_template_path()
 
 
 def template_fingerprint():
     """「这个页面是拿哪一版模板生成的」。
 
-    页面 = 模板 + 内联的令牌表，两样任一变了，磁盘上那份页面就不再是"用当前模板生成的"。
-    快照里记下它，`make_review` 才能分辨"这一版页面还是最新的"和"模板升级了、页面该重出"
-    ——单看页面自己的 sha 是分辨不出来的（那时页面与快照互相印证，两个都是旧的）。
+    涵盖全部参与构建的前端模块源码（shell/CSS/JS/icons/tokens/builder）、
+    生成器自身与版式索引。
     """
     path = review_template_path()
     if not path.is_file():
         return ''
-    tokens = resolve_module('planners-review-core')/'assets'/'dsh-tokens.css'
-    ui = resolve_module('planners-review-core')/'assets'
-    ui_files = [ui/'review-ui.css', *sorted((ui/'review-ui').glob('*'))]
-    tools = path.with_name('workbench-tools.js')
-    # 生成器自己与版式索引也进指纹：页面里的画廊数据是这两个模块算出来的，只比皮肤会漏掉数据层。
     generator = Path(__file__).resolve()
     index = generator.parent / 'template' / 'layout_index.py'
-    return ':'.join([sha(path), sha(tools) if tools.is_file() else '', sha(tokens) if tokens.is_file() else '',
-                     sha(generator), sha(index) if index.is_file() else '',
-                     *(sha(file) for file in ui_files if file.is_file())])
+    return ':'.join([
+        builder_fingerprint(),
+        sha(generator),
+        sha(index) if index.is_file() else '',
+    ])
 
 
 def template_library_root():
@@ -162,18 +76,13 @@ def _safe_name(value):
 
 
 def _applied_template(root):
-    """项目当前这套模板：v2 看 `template_pack/`，v1 看 `fidelity_template/`。
-
-    返回 `(manifest, pack_root, legacy)`。没有模板时 `(空, None, False)`。
-    """
+    """项目当前这套模板：读取 v2 `template_pack/`。没有模板时 `(空, None)`。"""
     project = Path(root) / '_internal' / '00_project'
     pack = project / 'template_pack'
     if pack.is_dir():
         manifest = read(pack / 'manifest.json', {}) or read(project / 'template_library_source.json', {})
-        return manifest, pack, False
-    if (project / 'fidelity_template' / 'template_registry.json').is_file():
-        return read(project / 'template_library_source.json', {}), project, True
-    return {}, None, False
+        return manifest, pack
+    return {}, None
 
 
 def _thumb(root, template_key, key, src, cache):
@@ -199,7 +108,7 @@ def _thumb(root, template_key, key, src, cache):
     return relative
 
 
-def _template_entry(root, template_id, manifest, pack_root, cache, applied=False, selectable=True, legacy=False):
+def _template_entry(root, template_id, manifest, pack_root, cache, applied=False, selectable=True):
     layouts = []
     for layout in layout_index.pack_layouts(pack_root):
         preview = layout.get('preview', '')
@@ -215,19 +124,15 @@ def _template_entry(root, template_id, manifest, pack_root, cache, applied=False
     declared = str(manifest.get('preview') or '')
     if declared and (Path(pack_root) / declared).is_file():
         cover = _thumb(root, template_id, '__cover__', Path(pack_root) / declared, cache)
-    elif legacy:
-        contact = Path(pack_root) / 'fidelity_template' / 'canvas_previews' / 'full_deck_contact_sheet.png'
-        cover = _thumb(root, template_id, '__cover__', contact, cache)
     if not cover and layouts:
         cover = layouts[0].get('preview', '')
     return {
         'template_id': template_id,
         'name': str(manifest.get('name') or template_id),
         'description': str(manifest.get('description') or ''),
-        'schema': str(manifest.get('schema') or ('planner.template-library.v1' if legacy else '')),
+        'schema': str(manifest.get('schema') or 'planner.multimodal-template-pack.v2'),
         'applied': applied,
         'selectable': selectable,
-        'legacy': legacy,
         'cover': cover,
         'layouts': layouts,
     }
@@ -237,21 +142,20 @@ def build_gallery(root, library_root=None):
     """工作台的模板/版式画廊数据。
 
     `library_root=''` 表示只列项目当前这套模板（测试用，也避免把大库的缩略图反复算）。
-    默认读随 Skill 发布的库；库条目只收 approved 的 v2 四件套——legacy fidelity 套用会切走
-    页面锁层流程，不适合在「版式只作参考」的面里当整套模板选。
+    默认读随 Skill 发布的库；库条目只收 approved 的 v2 Template Pack。
     """
     root = Path(root)
     cache_path = root / GALLERY_REL / 'cache.json'
     cache = read(cache_path, {})
     if not isinstance(cache, dict):
         cache = {}
-    manifest, pack_root, legacy = _applied_template(root)
+    manifest, pack_root = _applied_template(root)
     applied_id = str(manifest.get('template_id') or '') if manifest else ''
     templates = []
     if pack_root:
         templates.append(_template_entry(
             root, applied_id or 'project-template', manifest, pack_root, cache,
-            applied=True, selectable=not legacy, legacy=legacy))
+            applied=True, selectable=True))
     if library_root != '':
         library = Path(library_root) if library_root else template_library_root()
         if library.is_dir():
@@ -267,7 +171,7 @@ def build_gallery(root, library_root=None):
                     continue
                 templates.append(_template_entry(
                     root, template_id, data, manifest_path.parent, cache,
-                    applied=False, selectable=True, legacy=False))
+                    applied=False, selectable=True))
     write(cache_path, cache)
     return {'applied_template_id': applied_id, 'templates': templates}
 
@@ -279,18 +183,11 @@ def gallery_fingerprint(root, library_root=None):
     只看 manifest 里预计算的 `package_sha256`，不为指纹重算整包哈希。
     """
     root = Path(root)
-    project = root / '_internal' / '00_project'
     entries = []
-    manifest, pack_root, legacy = _applied_template(root)
+    manifest, pack_root = _applied_template(root)
     if pack_root:
-        if legacy:
-            entries.append(['applied', str(manifest.get('template_id') or ''),
-                            sha(project / 'template_library_source.json') if (project / 'template_library_source.json').is_file() else ''])
-            registry = pack_root / 'fidelity_template' / 'template_registry.json'
-            entries.append(['registry', sha(registry) if registry.is_file() else ''])
-        else:
-            entries.append(['applied', str(manifest.get('template_id') or ''),
-                            str(manifest.get('package_sha256') or '')])
+        entries.append(['applied', str(manifest.get('template_id') or ''),
+                        str(manifest.get('package_sha256') or '')])
     if library_root != '':
         library = Path(library_root) if library_root else template_library_root()
         if library.is_dir():
@@ -352,7 +249,7 @@ def generate(root, template_path=None, library_root=None):
         'draft': DRAFT_REL,
         'order': head['order'],
         'workbench_root': str(root),
-        'route': head.get('route', 'slides'),
+        'route': 'slides',
         'export_command_base': f'python3 {shlex.quote(str(Path(__file__).parent / "orchestrate/ppt_pipeline.py"))} {shlex.quote(str(root))} export',
         'local_fallback_command': f'python3 {shlex.quote(str(Path(__file__).with_name("review_surface.py")))} {shlex.quote(str(root))}',
         'gallery': build_gallery(root, library_root),
@@ -384,22 +281,7 @@ def generate(root, template_path=None, library_root=None):
             'previous': f'{VERSIONS_REL}/{previous.name}' if previous.exists() else '',
             **carried.get(k, {}),
         })
-    tpl_file = Path(template_path) if template_path else (Path(__file__).resolve().parents[1]/'assets/review/review.html')
-    if not tpl_file.is_file():
-        tpl_file = Path(__file__).resolve().parent / 'review.html'
-    template = tpl_file.read_text(encoding='utf-8')
-    # DSH 设计令牌随页面一起发：审阅页在不透明源 iframe 里，宿主的变量继承不进来、
-    # 外链样式表也会被信任围栏打回 403，所以这张表必须是**内联的**。
-    # 表只有一份，在公共接缝那儿（planners-review-core）—— 本 Skill 不再存副本。
-    tokens = (resolve_module('planners-review-core')/'assets'/'dsh-tokens.css').read_text(encoding='utf-8')
-    review_ui = json.loads(subprocess.check_output([
-        'node', str(resolve_module('planners-review-core')/'scripts/review-ui.mjs')], text=True))
-    html = template.replace('__DSH_TOKENS__', tokens)
-    html = html.replace('__REVIEW_UI__', review_ui['css'])
-    html = html.replace('__REVIEW_UI_SCRIPT__', review_ui['script'].replace('</script', '<\\/script'))
-    tools = review_template_path().with_name('workbench-tools.js').read_text(encoding='utf-8')
-    html = html.replace('__WORKBENCH_TOOLS__', tools.replace('</script', '<\\/script'))
-    html = html.replace('__DATA__', json.dumps(data, ensure_ascii=False).replace('<', '\\u003c'))
+    html = build_review_html('slides', data, template_path=template_path)
     (root/'02_visual_review.html').write_text(html, encoding='utf-8')
     snap['html_sha256'] = sha(root/'02_visual_review.html')
     write(root/REVIEW/'snapshot.json', snap)

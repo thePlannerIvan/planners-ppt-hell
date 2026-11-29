@@ -156,6 +156,22 @@ class SourceAssetTests(unittest.TestCase):
             )
             by_page.write_text(by_page_text, encoding="utf-8")
 
+            source_index_path = planners_dir / "source-index.json"
+            source_index_path.write_text(
+                json.dumps(
+                    {
+                        "contract_version": "source-index/2.1.0",
+                        "source_root": ".",
+                        "index_sha256": None,
+                        "sources": [],
+                        "blind_spots": [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
             audit_path = planners_dir / "fact-audit.json"
             audit_payload = {
                 "contract_version": "fact-audit/1.0.0",
@@ -163,14 +179,23 @@ class SourceAssetTests(unittest.TestCase):
                 "source_index": {"path": "source-index.json", "index_sha256": None, "read_at": None},
                 "checker": "test",
                 "blind_spots": [],
-                "suspects": [{"id": "s1", "verdict": "correct", "location": {"page": 1}}],
+                "suspects": [
+                    {
+                        "id": "s1",
+                        "surface": "占比 65%",
+                        "kind": "miscalc",
+                        "class": "derived",
+                        "verdict": "correct",
+                        "location": {"page": 1},
+                    }
+                ],
             }
             audit_path.write_text(json.dumps(audit_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
             init_script = Path(__file__).resolve().parents[1] / "init_svg_project.py"
             proj = root / "ppt-proj"
             subprocess.run(
-                [sys.executable, str(init_script), str(proj), "--source", str(by_page), "--route", "slides"],
+                [sys.executable, str(init_script), str(proj), "--source", str(by_page)],
                 check=True, capture_output=True, text=True,
             )
 
@@ -197,11 +222,11 @@ class SourceAssetTests(unittest.TestCase):
             audit_payload["artifact"]["sha256"] = "0" * 64
             audit_path.write_text(json.dumps(audit_payload, ensure_ascii=False, indent=2), encoding="utf-8")
             bad = subprocess.run(
-                [sys.executable, str(init_script), str(root / "ppt-proj-bad"), "--source", str(by_page), "--route", "slides"],
+                [sys.executable, str(init_script), str(root / "ppt-proj-bad"), "--source", str(by_page)],
                 capture_output=True, text=True,
             )
             self.assertNotEqual(bad.returncode, 0)
-            self.assertIn("sha256 mismatch", bad.stderr)
+            self.assertIn("artifact_changed", bad.stderr)
 
 
 if __name__ == "__main__":

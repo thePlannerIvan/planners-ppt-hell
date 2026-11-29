@@ -20,11 +20,9 @@ from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_v5 as fixtures  # noqa: E402
-from project_state import PNG, REVIEW, SVG, approved, read, write  # noqa: E402
+from project_state import PNG, REVIEW, SVG, read, write  # noqa: E402
 import workbench_store  # noqa: E402
-from ppt_pipeline import check, export, make_review, next_action, resolve  # noqa: E402
-from review_feedback import consume  # noqa: E402
-from ppt_pipeline import unresolved  # noqa: E402
+from ppt_pipeline import check, export, make_review  # noqa: E402
 import review_surface  # noqa: E402
 from lib.planners_modules import resolve_module  # noqa: E402
 sys.path.insert(0, str(resolve_module('planners-review-core') / 'scripts' / 'lib'))
@@ -103,20 +101,18 @@ class ReviewBrowserTests(unittest.TestCase):
                 page.wait_for_timeout(1200)   # 等启动那次宿主同步落定（它会在飞行中重画一次页面）
                 key = page.evaluate('() => pageOrder[0]')
 
-                # ① 上传：桥负责落盘，页面只记 rel
+                # ① 上传：桥负责落盘，页面只记 rel，右侧以紧凑参考图标签展示
                 page.locator('#newFile').set_input_files(str(root / PNG / (key + '.png')))
-                page.wait_for_selector('.asset')
+                page.wait_for_selector('#refAttachments .ref-chip')
                 rel = page.evaluate('(k) => state[k].assets[0].path', key)
                 self.assertTrue(rel.startswith('_internal/05_review/uploads/' + key + '/'), rel)
                 self.assertTrue((root / rel).is_file(), '上传件必须真的落在项目里')
                 self.assertEqual(page.evaluate('(k) => state[k].assets[0].sha256', key),
                                  hashlib.sha256((root / rel).read_bytes()).hexdigest())
-                # 图片的三个设定：显示方式与对齐要留在控件上，并随提交出去
-                page.locator('#assets .seg button[data-value=cover]').click()
-                page.locator('#assets .grid9 button[data-value="bottom-right"]').click()
+                self.assertIn(key + '.png', page.locator('#refAttachments .ref-chip').inner_text())
 
-                # ② 框选一处 + 添加批注
-                page.get_by_text('框选', exact=True).click()
+                # ② 批注一处 + 添加批注
+                page.get_by_text('批注', exact=True).click()
                 box = page.locator('#preview').bounding_box()
                 page.mouse.move(box['x'] + box['width'] * .1, box['y'] + box['height'] * .1)
                 page.mouse.down()
@@ -124,12 +120,10 @@ class ReviewBrowserTests(unittest.TestCase):
                 page.mouse.up()
                 page.locator('#regionNote').fill('标题压到了图')
                 page.get_by_text('添加批注', exact=True).click()
-                self.assertEqual(page.locator('.annotation').count(), 1, '框选要真的画出来')
+                self.assertEqual(page.locator('.annotation').count(), 1, '批注要真的画出来')
                 page.locator('#feedback').fill('顺便把副标题删掉')
 
-                # ③ 逐页提交。本地宿主是 http，页面按契约只允许它提交整套（`pageDispatch` 不露出）；
-                # 侧栏宿主（postMessage）才有逐页提交。这里把 transport 标成侧栏宿主，
-                # 走的仍是页面里同一个 `dispatchFeedback('page')` 入口与同一条 store 命令。
+                # ③ 逐页提交（DSH postMessage 宿主下会额外触发 wake）
                 page.evaluate("() => { review.transport='postMessage' }")
                 before = set(workbench_store.ensure(root)['tasks'])
                 self.assertTrue(page.evaluate("() => dispatchFeedback('page')"))
@@ -142,8 +136,9 @@ class ReviewBrowserTests(unittest.TestCase):
                 self.assertEqual(task['pages'][key]['feedback'], '顺便把副标题删掉')
                 self.assertEqual([a['text'] for a in task['pages'][key]['annotations']], ['标题压到了图'])
                 self.assertEqual(len(task['pages'][key]['assets']), 1, '上传件要随任务交出去')
-                self.assertEqual(task['pages'][key]['assets'][0]['fit'], 'cover', '页面上选的显示方式要进任务')
-                self.assertEqual(task['pages'][key]['assets'][0]['anchor'], 'bottom-right', '九宫格选的角要进任务')
+                self.assertEqual(task['pages'][key]['assets'][0]['operation'], 'add')
+                self.assertEqual(task['pages'][key]['assets'][0]['fit'], 'contain')
+                self.assertEqual(task['pages'][key]['assets'][0]['anchor'], 'center')
                 wake_posts = self.posts('/__review/wake')
                 self.assertTrue(wake_posts, '逐页提交必须唤醒模型')
                 self.assertIn('"unit":"' + key + '"', wake_posts[0][3].replace(' ', ''))
@@ -158,6 +153,7 @@ class ReviewBrowserTests(unittest.TestCase):
 
                 # ④ 页面手上还有**没落盘的直改**时，宿主前进一版 → 冲突；
                 # 这一状态下提交意见必须被拒（不许拿旧基版去写），人写的字全留着。
+                page.get_by_text('选择', exact=True).click()
                 page.wait_for_function('() => saveQueues.size===0&&!draftPromise')
                 page.locator('#svgStageWrap text').first.dblclick()
                 page.locator('#inlineCanvasEditor').fill('人手上还没存上的字')
@@ -281,7 +277,7 @@ class ReviewBrowserTests(unittest.TestCase):
                 page.wait_for_function("typeof canCommand!=='undefined'&&canCommand&&recoveryReady")
                 page.wait_for_selector('#rail button[data-key]')
                 page.wait_for_timeout(1200)
-                page.get_by_text('框选', exact=True).click()
+                page.get_by_text('批注', exact=True).click()
                 box = page.locator('#preview').bounding_box()
                 page.mouse.move(box['x'] + box['width'] * .1, box['y'] + box['height'] * .1)
                 page.mouse.down()
@@ -348,8 +344,8 @@ class ReviewBrowserTests(unittest.TestCase):
                     time.sleep(.05)
                 self.assertEqual(draft.get('page_order'), ['omega', 'alpha'])
                 self.assertTrue(draft['pages']['alpha']['svg_edits'])
-                self.assertTrue(page.locator('#inlineTextInput').is_hidden(),
-                                '顶部栏不应再承载主文字编辑输入框')
+                self.assertEqual(page.locator('#inlineTextInput').count(), 0,
+                                 '顶部栏不应再承载已废弃的主文字编辑输入框')
                 browser.close()
         finally:
             for item in hosts: review_host.stop_host(item)

@@ -20,7 +20,7 @@ _CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
 _CSS_VAR_RE = re.compile(r"var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([^()]*))?\)")
 
 
-def _css_declarations(text):
+def css_declarations(text):
     declarations = {}
     for piece in str(text or "").split(";"):
         if ":" not in piece:
@@ -33,6 +33,9 @@ def _css_declarations(text):
         if prop and value:
             declarations[prop] = value
     return declarations
+
+
+_css_declarations = css_declarations
 
 
 def _resolve_var_string(value, custom_props):
@@ -61,6 +64,9 @@ def _resolve_var_string(value, custom_props):
         if not changed:
             break
     return resolved
+
+
+resolve_var_string = _resolve_var_string
 
 
 def _simple_compound_matches(node, compound):

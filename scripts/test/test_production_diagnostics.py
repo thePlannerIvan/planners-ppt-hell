@@ -117,8 +117,8 @@ class DiagnosticTests(unittest.TestCase):
         (self.root/'vector.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200"/>')
         self.write_svg('<image href="vector.svg" width="400" height="200"/>')
         self.assertEqual(image_frames(self.svg)[0]['source'],{'width':400.,'height':200.})
-    def audit(self,page,doc=None,route='slides'):
-        return audit_copy(self.root,doc or {},{'page_key':'p1',**page},self.svg,route)
+    def audit(self,page,doc=None):
+        return audit_copy(self.root,doc or {},{'page_key':'p1',**page},self.svg)
     def test_copy_requires_explicit_confirmed_input(self):
         self.write_svg('<text>Original</text>')
         self.assertEqual(self.audit({'content':'Original'})['status'],'unchecked')
@@ -132,10 +132,6 @@ class DiagnosticTests(unittest.TestCase):
         self.write_svg('<text>user_id</text>')
         self.assertEqual(self.audit({'copy_confirmed':True,'content':'`user_id`'})['status'],'matched')
 
-    def test_video_scene_title_and_notes_do_not_authorize_copy(self):
-        self.write_svg('<text>Internal scene</text><text>Speaker notes</text>')
-        result=self.audit({'copy_confirmed':True,'title':'Internal scene','content':'Screen text','notes':'Speaker notes'},route='video')
-        self.assertEqual(len(result['suspect_text']),2)
     def test_empty_confirmed_copy_flags_any_prose(self):
         self.write_svg('<text>Unexpected</text>')
         self.assertEqual(self.audit({'copy_confirmed':True,'content':''})['status'],'warning')
@@ -144,16 +140,56 @@ class DiagnosticTests(unittest.TestCase):
         (self.root/'source.md').write_text('changed')
         result=self.audit({'copy_confirmed':True,'content':'Original'},{'source_path':'source.md','source_sha256':'stale'})
         self.assertEqual(result['status'],'unchecked')
-    def test_existing_visual_plan_binding_is_reused(self):
-        self.write_svg('<text>Screen text</text>')
-        directory=self.root/'_internal/00_project'
-        directory.mkdir(parents=True)
-        (directory/'page_manifest.json').write_text(json.dumps({'visual_plan':{'path':'missing-plan.json','sha256':'bound'}}))
-        self.assertEqual(self.audit({'copy_confirmed':True,'content':'Screen text'},route='video')['status'],'unchecked')
 
     def test_authorized_content_update_clears_suspect(self):
         self.write_svg('<text>Authorized</text>')
         self.assertEqual(self.audit({'copy_confirmed':True,'content':'Authorized'})['status'],'matched')
+
+    def test_bidirectional_copy_audit_flags_missing_title_paragraph_and_truncated_clause(self):
+        self.write_svg(
+            '<text id="t1">品牌重塑核心判断</text>'
+            '<text id="t2">第一段完整保留在画面中。</text>'
+            '<text id="t3">大众品牌与内部纪律，与</text>'
+        )
+        result = self.audit({
+            'copy_confirmed': True,
+            'title': '品牌重塑核心判断：从零起步',
+            'content': (
+                '![参考图](assets/ref.png)\n'
+                '- **第一段完整保留在画面中**。\n'
+                '- 第二段左栏正文整段被遗漏未上屏。\n'
+                '- [大众交易路线](https://example.com)需要内部纪律与全触点协同。\n'
+            ),
+        })
+        self.assertEqual(result['status'], 'warning')
+        issue_codes = [i['code'] for i in result['issues']]
+        self.assertIn('COPY_MISSING_FROM_SVG', issue_codes)
+        self.assertIn('COPY_NOT_IN_BASELINE', issue_codes)
+        missing_texts = [m['text'] for m in result['missing_text']]
+        self.assertTrue(any('从零起步' in t or '品牌重塑核心判断' in t for t in missing_texts), missing_texts)
+        self.assertTrue(any('第二段左栏正文整段被遗漏未上屏' in t for t in missing_texts), missing_texts)
+        self.assertTrue(any('大众交易路线' in t for t in missing_texts), missing_texts)
+        self.assertFalse(any('ref.png' in t for t in missing_texts), missing_texts)
+        self.assertFalse(any('第一段完整保留在画面中' in t for t in missing_texts), missing_texts)
+
+    def test_bidirectional_copy_audit_matches_when_all_title_and_content_clauses_present(self):
+        self.write_svg(
+            '<text id="t1">品牌重塑策略</text>'
+            '<text id="t2">第一句来自链接文案</text>'
+            '<text id="t3">第二句核心论据 42.5% 增长</text>'
+        )
+        result = self.audit({
+            'copy_confirmed': True,
+            'title': '## 品牌重塑策略',
+            'content': (
+                '![配图](img.png)\n'
+                '- 第一句来自[链接文案](https://example.com)。\n'
+                '- **第二句核心论据** 42.5% 增长！\n'
+            ),
+        })
+        self.assertEqual(result['status'], 'matched', result)
+        self.assertEqual(result['missing_text'], [])
+        self.assertEqual(result['suspect_text'], [])
 
 
 class PipelineDiagnosticsTests(unittest.TestCase):
@@ -188,7 +224,7 @@ class PipelineDiagnosticsTests(unittest.TestCase):
         summary=pipeline.check_summary(result)['pages'][0]
         self.assertEqual(summary['status'],'pass')
         self.assertIn('IMAGE_CROP_RISK',summary['issue_codes'])
-        row=pipeline.frames(self.root,['alpha'])['pages'][0]['images'][0]
+        row=image_frames(store.get_page(self.root,'alpha')['svg_path'])[0]
         self.assertEqual(row['element_id'],'hero')
         self.assertEqual(row['source_visible_fraction'],.2)
 
@@ -213,6 +249,7 @@ class PipelineDiagnosticsTests(unittest.TestCase):
 
     def test_batch_and_cached_results_include_copy_audit(self):
         document=ps.read(self.root/ps.CONTENT)
+        document['pages'][0]['title']='Original'
         document['pages'][0]['copy_confirmed']=True
         ps.write(self.root/ps.CONTENT,document)
         with patch.object(pipeline,'run',side_effect=self.fake_render):
@@ -223,6 +260,18 @@ class PipelineDiagnosticsTests(unittest.TestCase):
         self.assertEqual(second['pages'][0]['copy_audit']['status'],'matched')
         self.assertEqual(second['pages'][1]['copy_audit']['status'],'unchecked')
         self.assertTrue(all('png' in p for p in second['pages']))
+
+    def test_check_summary_includes_copy_missing_from_svg(self):
+        document=ps.read(self.root/ps.CONTENT)
+        document['pages'][0]['copy_confirmed']=True
+        document['pages'][0]['title']='缺失主标题'
+        document['pages'][0]['content']='Original\n这一整段内容被漏掉了。'
+        ps.write(self.root/ps.CONTENT,document)
+        with patch.object(pipeline,'run',side_effect=self.fake_render):
+            result=pipeline.check(self.root,['alpha'])
+        summary=pipeline.check_summary(result)['pages'][0]
+        self.assertIn('COPY_MISSING_FROM_SVG',summary['issue_codes'])
+        self.assertEqual(summary['copy_status'],'warning')
     def test_real_validator_failure_is_rechecked_and_stays_failed(self):
         checked=store.commit(self.root,{'op':'checkout','operation_id':'bad_checkout','page_key':'alpha'})
         path=Path(checked['candidate'])

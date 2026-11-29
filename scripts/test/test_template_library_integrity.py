@@ -64,7 +64,33 @@ class TemplateLibraryIntegrityTest(unittest.TestCase):
         result = verify_library()
         on_disk = {p.name for p in LIBRARY_ROOT.iterdir() if (p / "manifest.json").is_file()}
         self.assertEqual({p["template_id"] for p in result["packs"]}, on_disk)
+        self.assertNotIn("planner-simple-default", on_disk)
+        self.assertTrue(all(p["schema"] == "planner.multimodal-template-pack.v2" for p in result["packs"]))
         self.assertTrue(on_disk, "模板库为空：闸门没有对象可检查")
+
+    def test_legacy_v1_fidelity_pack_is_rejected_by_verify_library(self):
+        """v1 fidelity 包已被退役，verify_library 必须拒绝非 v2 模板包。"""
+        import json
+        import shutil
+        import tempfile
+        from template_library import package_hashes, package_sha256
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp) / "library"
+            pack = lib / "legacy-v1"
+            (pack / "fidelity_template").mkdir(parents=True)
+            (pack / "fidelity_template" / "template_registry.json").write_text("{}", encoding="utf-8")
+            hashes = package_hashes(pack)
+            (pack / "manifest.json").write_text(json.dumps({
+                "schema": "planner.template-library.v1",
+                "template_id": "legacy-v1",
+                "status": "approved",
+                "files": hashes,
+                "package_sha256": package_sha256(hashes),
+            }), encoding="utf-8")
+            result = verify_library(lib)
+            self.assertFalse(result["valid"])
+            self.assertTrue(result["packs"][0]["issues"])
 
     def test_repaired_pack_still_applies(self):
         """哈希修好之后，文档里的 `apply` 必须真的能跑通（不只是 validate 通过）。"""

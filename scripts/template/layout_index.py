@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
-"""Template layout index：把一套模板包读成「可选的版式」列表。
+"""Template layout index：把一套 v2 Template Pack 读成「可选的版式」列表。
 
-模板包有两种格式，版式索引在这里收成一个形状：
-
-  · 四件套 v2 —— 每个 `primitives/*.svg` 是一个版式；缩略图优先取
-    `previews/pages/<stem>.png`（内置包），再取 `previews/<stem>.png`（dark-titanium 那种），
-    最后取 `anchors/<stem>.png`。
-  · legacy fidelity —— `fidelity_template/template_registry.json` 的 layouts 是版式；
-    缩略图取 `fidelity_template/canvas_previews/pages/<layout_id>.png`。
-    传项目 `_internal/00_project` 或库包根都可以，两种根都能找到 registry。
+版式索引在这里收成一个形状：
+  · 优先读包自己声明的 `layouts.json`；
+  · 兼容未声明 `layouts.json` 的 v2 包 —— 每个 `primitives/*.svg` 是一个版式，
+    缩略图优先取 `previews/pages/<stem>.png`，再取 `previews/<stem>.png`，最后取 `anchors/<stem>.png`。
 
 这个模块只做**读**：不改包、不算哈希、不写缩略图。工作台画廊与模板审阅都从这里取版式，
 页面执行时再按 `primitive` 指向的 SVG 看具体构图。
@@ -30,22 +26,11 @@ def read_json(path, default=None):
 
 
 def pack_format(root):
-    """`four-piece` / `fidelity` / ''。只按目录事实判断，不看 manifest 的 schema 字符串。"""
+    """`four-piece` / ''。只按目录事实判断，不看 manifest 的 schema 字符串。"""
     root = Path(root)
     if (root / "primitives").is_dir() and any((root / "primitives").glob("*.svg")):
         return "four-piece"
-    if fidelity_dir(root) is not None:
-        return "fidelity"
     return ""
-
-
-def fidelity_dir(root):
-    """fidelity registry 所在目录：库包是 `fidelity_template/`，项目里是 `_internal/00_project/fidelity_template/`。"""
-    root = Path(root)
-    for candidate in (root / "fidelity_template", root):
-        if (candidate / "template_registry.json").is_file():
-            return candidate
-    return None
 
 
 def short_number(layout_id):
@@ -101,33 +86,6 @@ def four_piece_layouts(pack):
     return layouts
 
 
-def fidelity_layouts(root):
-    root = Path(root)
-    fidelity = fidelity_dir(root)
-    if fidelity is None:
-        return []
-    registry = read_json(fidelity / "template_registry.json", {})
-    prefix = ""
-    if fidelity != root:
-        prefix = fidelity.relative_to(root).as_posix() + "/"
-    layouts = []
-    for layout_id, layout in (registry.get("layouts") or {}).items():
-        canvas = str(layout.get("canvas_file") or "")
-        preview = ""
-        for relative in (f"canvas_previews/pages/{layout_id}.png", f"canvas_previews/{layout_id}.png"):
-            if (fidelity / relative).is_file():
-                preview = prefix + relative
-                break
-        layouts.append({
-            "layout_id": str(layout_id),
-            "name": layout_name(layout_id),
-            "number": short_number(layout_id),
-            "preview": preview,
-            "primitive": (prefix + canvas) if canvas else "",
-        })
-    return layouts
-
-
 def declared_layouts(root):
     """包自己声明的版式索引（`layouts.json`）。脚手架与人工策展都写这一份。
 
@@ -170,16 +128,13 @@ def declared_layouts(root):
 def pack_layouts(root):
     """一套包的版式列表。包不可识别时返回空列表，不抛异常。
 
-    优先读包自己声明的 `layouts.json`；旧包没有它时，按原语/legacy registry 派生。
+    优先读包自己声明的 `layouts.json`；旧 v2 包没有它时，按原语派生。
     """
     declared = declared_layouts(root)
     if declared:
         return declared
-    kind = pack_format(root)
-    if kind == "four-piece":
+    if pack_format(root) == "four-piece":
         return four_piece_layouts(root)
-    if kind == "fidelity":
-        return fidelity_layouts(root)
     return []
 
 

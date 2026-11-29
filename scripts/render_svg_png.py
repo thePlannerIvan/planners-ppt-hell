@@ -5,8 +5,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from canvas_frame import svg_frame  # noqa: E402
 
@@ -111,28 +109,6 @@ def update_manifest_png_paths(manifest_path, written_files):
         manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def make_contact_sheet(written_files, output_path):
-    if not written_files:
-        return ""
-    thumb_w, thumb_h, gap, label_h = 600, 338, 30, 44
-    cols = min(3, len(written_files))
-    rows = (len(written_files) + cols - 1) // cols
-    canvas_w = gap + cols * (thumb_w + gap)
-    canvas = Image.new("RGB", (canvas_w, gap + rows * (thumb_h + label_h + gap)), "#EEF2F6")
-    draw = ImageDraw.Draw(canvas)
-    for index, file_path in enumerate(written_files):
-        image = Image.open(file_path).convert("RGB")
-        image.thumbnail((thumb_w, thumb_h))
-        x = gap + (index % cols) * (thumb_w + gap)
-        y = gap + (index // cols) * (thumb_h + label_h + gap) + label_h
-        canvas.paste(image, (x, y))
-        draw.text((x, y - label_h + 10), Path(file_path).stem, fill="#1F2933")
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(output_path)
-    return str(output_path)
-
-
 def main():
     parser = argparse.ArgumentParser(
         description="Render SVG files to PNG previews. Requires playwright installed with a browser runtime."
@@ -141,18 +117,9 @@ def main():
     parser.add_argument("png_dir", help="Output directory for PNG previews")
     parser.add_argument("--manifest", default="", help="Optional _internal/00_project/page_manifest.json")
     parser.add_argument("--update-manifest", action="store_true", help="Update png_path for rendered pages")
-    parser.add_argument("--contact-sheet-only", action="store_true", help="Rebuild the full-deck contact sheet from existing page PNGs")
     args = parser.parse_args()
 
     png_dir = Path(args.png_dir)
-    if args.contact_sheet_only:
-        existing = sorted((png_dir / "pages").glob("*.png"))
-        if not existing:
-            raise SystemExit("No existing page PNGs found for contact sheet.")
-        contact_sheet = make_contact_sheet(existing, png_dir / "full_deck_contact_sheet.png")
-        print(json.dumps({"count": len(existing), "contact_sheet": contact_sheet}, ensure_ascii=False, indent=2))
-        return
-
     svg_files = select_svg_files(args.svg_dir, args.manifest)
     svg_files = [Path(f) for f in svg_files if Path(f).exists()]
     if not svg_files:
@@ -170,7 +137,6 @@ def main():
         raise SystemExit(result.returncode)
 
     written = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    contact_sheet = make_contact_sheet(written, png_dir / "full_deck_contact_sheet.png")
     def portable(path):
         try:
             return str(Path(path).resolve().relative_to(png_dir.resolve()))
@@ -199,7 +165,6 @@ def main():
         "files": files_meta,
         "count": len(written),
         "all_valid_size": all(f["valid_size"] for f in files_meta),
-        "contact_sheet": portable(contact_sheet),
     }
     png_dir.mkdir(parents=True, exist_ok=True)
     (png_dir / "png_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")

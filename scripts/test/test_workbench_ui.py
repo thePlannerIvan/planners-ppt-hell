@@ -69,7 +69,7 @@ class WorkbenchGeneratorTests(unittest.TestCase):
         ensure(self.root)
 
     def tearDown(self):
-        # 后台重渲可能还在写 _internal/06_workbench；它写完再删，别把异步当同步。
+        # Retry cleanup briefly if SQLite/browser handles on _internal/06_workbench are still releasing.
         for _ in range(40):
             try:
                 self.tmp.cleanup()
@@ -169,6 +169,16 @@ class WorkbenchGeneratorTests(unittest.TestCase):
         target = next(node for node in frozen.iter() if node.get('id') == 'heading')
         self.assertEqual(target.get('data-step'), 'step-one')
         self.assertEqual(target.get('data-anim'), 'fade')
+
+    def test_prepare_inline_svg_rejects_out_of_root_image_but_allows_missing_local_image(self):
+        stored = get_page(self.root, 'alpha')
+        stored['svg'] = re.sub(r'href="[^"]+"', 'href="missing_local.png"', stored['svg'])
+        # Missing in-root image should not crash preview
+        self.assertIn('missing_local.png', prepare_inline_svg(self.root, 'alpha', stored))
+        # Out-of-root path traversal must raise ValueError, not be swallowed
+        stored['svg'] = stored['svg'].replace('href="missing_local.png"', 'href="../../../../../etc/passwd"')
+        with self.assertRaisesRegex(ValueError, 'outside project'):
+            prepare_inline_svg(self.root, 'alpha', stored)
 
 
 @unittest.skipUnless(os.environ.get('PPT_WORKBENCH_BROWSER_TESTS') == '1',
@@ -460,9 +470,9 @@ class WorkbenchBrowserTests(WorkbenchGeneratorTests):
         tree = ET.fromstring(get_page(self.root, 'alpha')['svg'])
         self.assertEqual(next(node.get('font-size') for node in tree.iter() if node.get('id') == 'heading'), '50')
 
-    def test_http_hides_page_dispatch_and_supports_whole_deck(self):
-        self.page.evaluate("() => {review.transport='http';document.querySelector('#pageDispatch').hidden=true}")
-        self.assertFalse(self.page.locator('#pageDispatch').is_visible())
+    def test_http_shows_page_dispatch_and_supports_page_and_deck(self):
+        self.page.evaluate("() => {review.transport='http'}")
+        self.assertTrue(self.page.locator('#pageDispatch').is_visible())
         self.page.locator('#feedback').fill('Whole deck task')
         self.assertTrue(self.page.evaluate("() => dispatchFeedback('deck')"))
         feedback = [body for body in self.calls if body.get('op') == 'feedback'][-1]
@@ -566,7 +576,7 @@ class WorkbenchBrowserTests(WorkbenchGeneratorTests):
             page = context.new_page()
             page.goto(host['url'])
             page.wait_for_function("typeof canCommand!=='undefined'&&canCommand")
-            self.assertFalse(page.locator('#pageDispatch').is_visible())
+            self.assertTrue(page.locator('#pageDispatch').is_visible())
             page.locator('#svgStageWrap text').first.dblclick()
             page.locator('#inlineCanvasEditor').fill('Real HTTP durable text')
             self.assertTrue(page.evaluate('() => flushWorkbench()'))
@@ -614,7 +624,7 @@ class WorkbenchBrowserTests(WorkbenchGeneratorTests):
         self.page.locator('#versionMenu summary').click()
         history_labels = self.page.locator('#historyRevision').locator('option').all_inner_texts()
         self.assertEqual(history_labels[0], '当前版本')
-        self.assertTrue(history_labels[1].startswith('历史版本 '))
+        self.assertRegex(history_labels[1], r'^\d{2}/\d{2} \d{2}:\d{2} · AI 生成$')
         self.assertFalse(self.page.locator('#microEditBar').is_visible())
         self.assertTrue(self.page.locator('.review-brand-mark').is_visible())
         self.assertFalse(self.page.get_by_text('Logics', exact=True).is_visible())

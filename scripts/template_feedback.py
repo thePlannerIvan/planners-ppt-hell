@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
 """模板审阅的收件层：读页面经宿主**原样落盘**的 `template_feedback.json` → 校验 → 规范化 → 写回。
 
-与页面审阅同一套分工（`review_feedback.py`）：**页面写原始状态，Skill 说了算**。
+**页面写原始状态，Skill 说了算**。
 页面不能自证 —— `approved` / `all_approved` / `discarded_layouts` / `revision_layouts`
 一律在这里按 `layouts` 重新算出来再写回；页面写的那个值只是"页面以为的"。
 
-**对外语义一个字不改**：文件仍是 `_internal/00_project/template_feedback.json`，字段仍是
-`review_id / submission_action / approved / all_approved / template_name / overall_feedback /
-layouts[{approved, decision, custom_feedback}]` —— `template_library.publish()` 的
-`require_approved_feedback()` 读到的还是同一件事（批准、模板名、逐版式通过、review_id 绑定）。
-
 **一处事实只有一个来源**：这一版审阅页该有哪些 Layout，取**快照里写下的那份列表**
-（生成审阅页时与页面一起写的）。以前按 `page_manifest.template_intake.mode` 推：非 fidelity
-就只认 `reference_system`，而**页面是按 registry 的 layouts 渲染的** —— 两个来源，于是
-"页面显示 5 个、收件只要 1 个"，一份完全正确的提交会被判成"没覆盖全部 Layout"。
+（生成审阅页时与页面一起写的）。
 """
 import json
 import sys
@@ -23,14 +16,13 @@ from pathlib import Path
 from project_state import PROJECT, TEMPLATE_REVIEW_SNAPSHOT, event, read, sha, template_version, write
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'template'))
-from layout_canvas import registry_canvases_ready                    # noqa: E402
-from template_visual_gate import review_complete as canvas_review_complete  # noqa: E402
 
 FEEDBACK = 'template_feedback.json'
 ENTRY = '00_template_review.html'
-REGISTRY = 'fidelity_template/template_registry.json'
 ACTIONS = {'submit_batch', 'approve_all'}
 DECISIONS = {'pass', 'discard', 'revise'}
+
+
 def png_hashes(root):
     """审阅对象（源模板渲染页）此刻的字节摘要 —— 批准绑上去，重渲染之后批准自动作废。"""
     base = Path(root)/PROJECT/'template_visuals'
@@ -38,17 +30,12 @@ def png_hashes(root):
 
 
 def package_hashes(root):
-    """模板包（registry / canvases / previews）此刻的字节摘要 —— 重建模板之后批准自动作废。"""
-    pack=Path(root)/PROJECT/'template_pack'
+    """模板包（`template_pack`）此刻的字节摘要 —— 重建模板之后批准自动作废。"""
+    pack = Path(root)/PROJECT/'template_pack'
     if pack.is_dir():
         from template_library import package_hashes as pack_hashes
-        return {str((pack/rel).relative_to(Path(root))):value for rel,value in pack_hashes(pack).items()}
-    base = Path(root)/PROJECT/'fidelity_template'
-    files = [base/'template_registry.json',
-             *sorted((base/'layout_canvases').glob('*.svg')),
-             *sorted((base/'canvas_previews'/'pages').glob('*.png')),
-             base/'canvas_previews'/'full_deck_contact_sheet.png']
-    return {str(path.relative_to(Path(root))): sha(path) for path in files if path.is_file()}
+        return {str((pack/rel).relative_to(Path(root))): value for rel, value in pack_hashes(pack).items()}
+    return {}
 
 
 # 这两句是**对外协议**（agent 与旧服务器都用过这两句），保持原文。
@@ -65,22 +52,22 @@ def template_review_snapshot(root):
 
 
 def expected_layouts(root):
-    """这一版审阅页该有哪些 Layout —— **快照说了算**（与页面同源），退一步才用 registry。"""
+    """这一版审阅页该有哪些 Layout —— **快照说了算**（与页面同源），退一步才用 `template_pack` 索引。"""
     snapshot = template_review_snapshot(root)
     listed = snapshot.get('layouts')
     if isinstance(listed, list) and listed:
         return [str(one) for one in listed]
-    registry = read(Path(root)/PROJECT/REGISTRY, {})
-    if isinstance(registry.get('layouts'), dict) and registry['layouts']:
-        return [str(one) for one in registry['layouts']]
+    pack = Path(root) / PROJECT / 'template_pack'
+    if pack.is_dir():
+        from layout_index import pack_layouts
+        layouts = [item['layout_id'] for item in pack_layouts(pack) if item.get('layout_id')]
+        if layouts:
+            return layouts
     return ['reference_system']
 
 
 def stale_reason(root, data):
-    """「必须看过当前版本」的保护：快照 + review_id + HTML hash + 模板版本，四条全对才算数。
-
-    与旧服务器逐字一致（原文返回，交给调用方报给人看）。
-    """
+    """「必须看过当前版本」的保护：快照 + review_id + HTML hash + 模板版本，四条全对才算数。"""
     root = Path(root)
     snapshot = template_review_snapshot(root)
     if not snapshot:
@@ -110,20 +97,39 @@ def _candidate_audit_ready(root):
         return False
 
 
-def _fidelity_ready(root):
-    if (Path(root)/PROJECT/'template_pack').is_dir():
-        from template_library import validate_pack_dir
-        return validate_pack_dir(Path(root)/PROJECT/'template_pack')['valid']
-    registry = read(Path(root)/PROJECT/REGISTRY, {})
-    layouts = registry.get('layouts') if isinstance(registry, dict) else None
-    if not isinstance(layouts, dict) or not layouts:
-        return True                      # 不是 fidelity 提取（没有 registry）→ 这条门不适用
-    try:
-        return bool(all(layout.get('required_components') for layout in layouts.values())) and \
-            registry_canvases_ready(registry, Path(root)/PROJECT/'fidelity_template') and \
-            canvas_review_complete(root)
-    except (OSError, ValueError, TypeError):
+def _pack_ready(root):
+    pack = Path(root) / PROJECT / 'template_pack'
+    if not pack.is_dir():
         return False
+    from template_library import validate_pack_dir
+    return validate_pack_dir(pack, strict=True)['valid']
+
+
+def _annotation_error(annotations):
+    """Validate optional spatial annotations list on a layout decision."""
+    if annotations is None:
+        return ''
+    if not isinstance(annotations, list):
+        return 'layout annotations must be a list'
+    for item in annotations:
+        if not isinstance(item, dict):
+            return 'each annotation must be an object'
+        if not str(item.get('text') or '').strip():
+            return 'each annotation requires normalized x/y/w/h and text'
+        try:
+            x, y, w, h = (float(item[key]) for key in ('x', 'y', 'w', 'h'))
+        except (KeyError, TypeError, ValueError):
+            return 'each annotation requires normalized x/y/w/h and text'
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+            return 'each annotation requires normalized x/y/w/h and text'
+    return ''
+
+
+def _has_annotation_feedback(item):
+    annotations = item.get('annotations') if isinstance(item, dict) else None
+    return isinstance(annotations, list) and any(
+        isinstance(a, dict) and bool(str(a.get('text') or '').strip()) for a in annotations
+    )
 
 
 def validate(root, data, expected=None):
@@ -144,12 +150,20 @@ def validate(root, data, expected=None):
             and isinstance(layouts[key].get('approved'), bool) for key in expected):
         errors.append(DECISIONS_MESSAGE)
         layouts = layouts if isinstance(layouts, dict) else {}
+    for key in expected:
+        entry = layouts.get(key)
+        if isinstance(entry, dict) and 'annotations' in entry:
+            ann_err = _annotation_error(entry.get('annotations'))
+            if ann_err and ann_err not in errors:
+                errors.append(ann_err)
     # 派生量一律**重新算**（页面写的 approved 不算数）：
     all_pass = bool(expected) and all(layouts.get(key, {}).get('decision') == 'pass' for key in expected)
     overall = str(data.get('overall_feedback', '')).strip()
     missing = [key for key in expected
                if layouts.get(key, {}).get('decision') == 'revise'
-               and not str(layouts.get(key, {}).get('custom_feedback', '')).strip() and not overall]
+               and not str(layouts.get(key, {}).get('custom_feedback', '')).strip()
+               and not _has_annotation_feedback(layouts.get(key, {}))
+               and not overall]
     if missing:
         errors.append('each revised layout requires per-layout or overall feedback')
     if action == 'approve_all' and not all_pass:
@@ -159,13 +173,21 @@ def validate(root, data, expected=None):
         errors.append('all-pass requires a template name')
     if all_pass and not _candidate_audit_ready(root):
         errors.append('all-pass requires the candidate audit (template_asset_registry covers every extracted candidate)')
-    if all_pass and not _fidelity_ready(root):
-        errors.append('all-pass requires the visual gate: every layout canvas current and the canvas self-review complete')
+    if all_pass and not _pack_ready(root):
+        errors.append('all-pass requires a complete valid v2 template_pack')
+    annotated_layouts = sorted(key for key in expected if _has_annotation_feedback(layouts.get(key, {})))
+    annotation_count = sum(
+        len(layouts.get(key, {}).get('annotations') or [])
+        for key in expected
+        if isinstance(layouts.get(key, {}).get('annotations'), list)
+    )
     summary = {
         'all_pass': all_pass,
         'passed': sorted(key for key in expected if layouts.get(key, {}).get('decision') == 'pass'),
         'discarded_layouts': sorted(key for key in expected if layouts.get(key, {}).get('decision') == 'discard'),
         'revision_layouts': sorted(key for key in expected if layouts.get(key, {}).get('decision') == 'revise'),
+        'annotated_layouts': annotated_layouts,
+        'annotation_count': annotation_count,
         'template_name': template_name,
         'expected_layouts': expected,
     }

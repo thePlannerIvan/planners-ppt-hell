@@ -20,8 +20,8 @@
 
 `dir` 为什么是项目根：两个审阅页都生成在项目根（`02_visual_review.html` / `00_template_review.html`），
 而 visual 面要加载的渲染图在 `_internal/03_png_preview/`、上传件在 `_internal/05_review/uploads/`、
-页内素材在 `_internal/02_svg_source/` 与 `_internal/00_project/source/assets/`；template 面的 canvas
-在 `_internal/00_project/fidelity_template/`、源模板证据在 `_internal/00_project/template_visuals/`。
+页内素材在 `_internal/02_svg_source/` 与 `_internal/00_project/source/assets/`；template 面的原语
+在 `_internal/00_project/template_pack/`、源模板证据在 `_internal/00_project/template_visuals/`。
 这几处的最近公共祖先是项目根，所以 `dir` 只能取项目根——把审阅页搬进子目录会改动项目契约里的
 产物位置，不在这一轮里做。宿主仍然会做包含性校验（serve 的每个路径都必须落在 `dir` 的 realpath 子树里）。
 """

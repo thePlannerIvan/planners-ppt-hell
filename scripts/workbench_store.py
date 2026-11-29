@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import uuid
@@ -16,6 +15,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from canvas_frame import project_frame
+from lib.svg_inline_view import prepare_inline_svg
 
 STORE = '_internal/06_workbench'
 VIEW = '_internal/02_svg_source'
@@ -261,7 +261,8 @@ def initialize(root):
     manifest = load(Path(root) / '_internal/00_project/page_manifest.json', {})
     pages = content.get('pages', [])
     head = {'version': 'svg-workbench/1', 'order': [], 'pages': {}, 'tasks': {}, 'operations': {},
-            'route': manifest.get('route', 'slides'), 'upstream': manifest.get('input_binding', {}),
+            'route': manifest.get('route', 'slides'),
+            'upstream': copy.deepcopy(manifest.get('upstream') or {}),
             'input_kind': manifest.get('input_kind', 'production'), 'created_at': now()}
     for page in pages:
         key = page.get('page_key', '')
@@ -313,6 +314,9 @@ def get_page(root, key):
 
 
 GEOMETRY_ATTRIBUTES = ('x', 'y', 'transform')
+ALLOWED_IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg')
+ALLOWED_PRESERVE_ASPECT_RATIOS = ('xMidYMid slice', 'xMidYMid meet')
+IMAGE_ASSET_DIRS = ('_internal/05_review/uploads', '_internal/00_project/source')
 
 
 def _pin_geometry(node, guard):
@@ -350,7 +354,128 @@ def with_implicit_geometry(protected, current_svg):
     return effective
 
 
-def apply_edits(tree, edits, protected):
+def _parse_font_size(node, tspans):
+    for candidate in ([tspans[-1], node] if tspans else [node]):
+        raw = candidate.get('font-size')
+        if raw:
+            match = re.match(r'^\s*([0-9]+(?:\.[0-9]+)?)', str(raw))
+            if match:
+                return float(match.group(1))
+        style = candidate.get('style') or ''
+        match = re.search(r'font-size\s*:\s*([0-9]+(?:\.[0-9]+)?)', style, re.I)
+        if match:
+            return float(match.group(1))
+    return 24.0
+
+
+def _resolve_dy_step(node, tspans):
+    for span in reversed(tspans):
+        raw_dy = (span.get('dy') or '').strip()
+        match = re.match(r'^([+-]?\d+(?:\.\d+)?)\s*(?:px|em|rem|pt)?$', raw_dy)
+        if match and float(match.group(1)) > 0:
+            return raw_dy
+    step = round(_parse_font_size(node, tspans) * 1.35, 2)
+    return str(int(step)) if step == int(step) else f'{step:g}'
+
+
+def _apply_text_lines(node, lines, protected):
+    if node.tag.split('}')[-1] != 'text' or not isinstance(lines, list) or not lines or any(not isinstance(item, str) for item in lines):
+        raise StoreError('invalid_edit', 'Multi-line text edits require a text element and non-empty string lines')
+    tspans = [child for child in list(node) if child.tag.split('}')[-1] == 'tspan']
+    if not tspans and len(lines) == 1:
+        for descendant in list(node.iter())[1:]:
+            protected.pop(descendant.get(ID_ATTR), None)
+        for child in list(node):
+            node.remove(child)
+        node.text = lines[0]
+        return []
+    step_dy = _resolve_dy_step(node, tspans)
+    node.text = None
+    if not tspans:
+        tspan_tag = '{http://www.w3.org/2000/svg}tspan' if '}' in node.tag else 'tspan'
+        updated = []
+        for idx, line_text in enumerate(lines):
+            span = ET.SubElement(node, tspan_tag)
+            span.set(ID_ATTR, 'wb_' + uuid.uuid4().hex)
+            if node.get('x') is not None:
+                span.set('x', node.get('x'))
+            span.set('dy', '0' if idx == 0 else step_dy)
+            span.text = line_text
+            updated.append(span)
+        return updated
+    updated = []
+    for idx in range(min(len(lines), len(tspans))):
+        span = tspans[idx]
+        for descendant in list(span.iter())[1:]:
+            protected.pop(descendant.get(ID_ATTR), None)
+        for child in list(span):
+            span.remove(child)
+        span.text = lines[idx]
+        span.tail = None
+        updated.append(span)
+    if len(lines) < len(tspans):
+        for extra in tspans[len(lines):]:
+            for descendant in extra.iter():
+                protected.pop(descendant.get(ID_ATTR), None)
+            node.remove(extra)
+    else:
+        template = tspans[-1]
+        for line_text in lines[len(tspans):]:
+            cloned = ET.Element(template.tag, dict(template.attrib))
+            cloned.attrib.pop('id', None)
+            cloned.attrib.pop('y', None)
+            cloned.set(ID_ATTR, 'wb_' + uuid.uuid4().hex)
+            if 'x' not in cloned.attrib and node.get('x') is not None:
+                cloned.set('x', node.get('x'))
+            cloned.set('dy', step_dy)
+            cloned.text = line_text
+            cloned.tail = None
+            node.append(cloned)
+            updated.append(cloned)
+    return updated
+
+
+def _apply_image_edit(node, edit, guard, root, source_dir):
+    if node.tag.split('}')[-1] != 'image':
+        raise StoreError('invalid_edit', 'Image edits require an image element')
+    asset_rel = edit.get('asset_rel')
+    preserve = edit.get('preserve_aspect_ratio')
+    if asset_rel is None and preserve is None:
+        raise StoreError('invalid_edit', 'Image edits require asset_rel or preserve_aspect_ratio')
+    if preserve is not None:
+        if preserve not in ALLOWED_PRESERVE_ASPECT_RATIOS:
+            raise StoreError('invalid_edit', 'preserve_aspect_ratio must be xMidYMid slice or xMidYMid meet')
+        node.set('preserveAspectRatio', preserve)
+        guard.setdefault('attributes', {})['preserveAspectRatio'] = preserve
+    if asset_rel is not None:
+        if not isinstance(asset_rel, str) or not asset_rel.strip() or root is None:
+            raise StoreError('invalid_edit', 'Image edits require a valid project-relative asset_rel')
+        if Path(asset_rel).is_absolute():
+            raise StoreError('outside_project', 'Image asset_rel must be relative to project root', path=str(asset_rel))
+        resolved = inside(root, asset_rel)
+        allowed = False
+        for rel_dir in IMAGE_ASSET_DIRS:
+            base_dir = Path(root).resolve() / rel_dir
+            try:
+                inside(base_dir, resolved)
+                allowed = True
+                break
+            except StoreError:
+                continue
+        if not allowed:
+            raise StoreError('outside_project', 'Image asset_rel must be inside uploads or source directory',
+                             path=str(asset_rel))
+        if resolved.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+            raise StoreError('invalid_asset', 'Unsupported image extension', path=str(asset_rel))
+        if not resolved.is_file():
+            raise StoreError('missing_asset', 'Image file not found', path=str(asset_rel))
+        base_source = Path(source_dir).resolve() if source_dir is not None else Path(root).resolve() / VIEW
+        node.set('href', os.path.relpath(resolved, base_source))
+        node.attrib.pop(XLINK, None)
+        guard['asset_sha256'] = digest(resolved.read_bytes())
+
+
+def apply_edits(tree, edits, protected, root=None, source_dir=None):
     for edit in edits:
         identity = edit.get('element_id')
         node = elements(tree).get(identity)
@@ -358,7 +483,16 @@ def apply_edits(tree, edits, protected):
             raise StoreError('missing_element', 'Edited element no longer exists', element_id=identity)
         guard = protected.setdefault(identity, {})
         kind = edit.get('kind')
-        if kind == 'text':
+        if kind == 'text_lines' or (kind == 'text' and edit.get('lines') is not None):
+            updated = _apply_text_lines(node, edit.get('lines'), protected)
+            guard['text'] = ''.join(node.itertext())
+            if updated:
+                guard['text_nodes'] = [{'element_id': span.get(ID_ATTR), 'slot': 'text', 'value': span.text or ''}
+                                       for span in updated]
+            else:
+                guard.pop('text_nodes', None)
+            _pin_geometry(node, guard)
+        elif kind == 'text':
             value = edit.get('value')
             if not isinstance(value, str) or node.tag.split('}')[-1] not in ('text', 'tspan'):
                 raise StoreError('invalid_edit', 'Text edits require a text element and string')
@@ -400,6 +534,8 @@ def apply_edits(tree, edits, protected):
                 else:
                     node.set(attribute, str(value))
                 guard.setdefault('attributes', {})[attribute] = None if value is None else str(value)
+        elif kind == 'image':
+            _apply_image_edit(node, edit, guard, root, source_dir)
         elif kind == 'delete':
             parent = next((p for p in tree.iter() if node in list(p)), None)
             if parent is None:
@@ -423,7 +559,7 @@ def apply_edits(tree, edits, protected):
     return tree
 
 
-def lost_edits(tree, protected, authorized=()):
+def lost_edits(tree, protected, authorized=(), assets=None):
     lookup = elements(tree)
     lost = []
     for identity, guard in protected.items():
@@ -440,6 +576,14 @@ def lost_edits(tree, protected, authorized=()):
                     wrong = True
             if any(node.get(k) != v for k, v in guard.get('attributes', {}).items()):
                 wrong = True
+            if 'asset_sha256' in guard:
+                if assets is not None:
+                    if assets.get(identity) != guard['asset_sha256']:
+                        wrong = True
+                else:
+                    href = node.get('href') or node.get(XLINK) or ''
+                    if not href.startswith('assets/') or Path(href).stem != guard['asset_sha256']:
+                        wrong = True
         if wrong:
             lost.append(identity)
     return lost
@@ -527,21 +671,11 @@ def revision_changes(before, after, after_svg):
             'no_change': not (added or removed or modified or notes_changed or protection_changed)}
 
 
-def _queue_render(root, key, revision):
-    """保存之后异步重渲这一页的位图。
-
-    同步渲一次要 ~2 秒，人打字时每个自动保存都等它，会把保存队列拖长；
-    后台渲、并且只写回「仍是当前版本」的那一次，位图就不会长期停在旧内容上。
-    """
-    script = Path(__file__).resolve().parent / 'render_revision.py'
-    if not script.is_file():
-        return False
-    try:
-        subprocess.Popen([sys.executable, str(script), str(Path(root).resolve()), key, revision],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        return True
-    except OSError:
-        return False
+def _text_lines(node):
+    tspans = [child for child in list(node) if child.tag.split('}')[-1] == 'tspan']
+    if tspans:
+        return [''.join(span.itertext()) for span in tspans]
+    return [''.join(node.itertext())]
 
 
 def sync_human_copy(root, head, key, before, tree):
@@ -552,12 +686,19 @@ def sync_human_copy(root, head, key, before, tree):
     """
     if not before.get('svg'):
         return
-    old_texts = {node.get(ID_ATTR): ''.join(node.itertext()) for node in ET.fromstring(before['svg']).iter()
+    old_nodes = {node.get(ID_ATTR): node for node in ET.fromstring(before['svg']).iter()
                  if node.tag.split('}')[-1] == 'text'}
-    new_texts = {node.get(ID_ATTR): ''.join(node.itertext()) for node in tree.iter()
+    new_nodes = {node.get(ID_ATTR): node for node in tree.iter()
                  if node.tag.split('}')[-1] == 'text'}
-    changed = [(old_texts[i], new_texts[i]) for i in new_texts
-               if i in old_texts and old_texts[i] != new_texts[i] and new_texts[i].strip()]
+    changed = []
+    for identity, new_node in new_nodes.items():
+        old_node = old_nodes.get(identity)
+        if old_node is None:
+            continue
+        old_text = ''.join(old_node.itertext())
+        new_text = ''.join(new_node.itertext())
+        if old_text != new_text and new_text.strip():
+            changed.append((old_text, new_text, '\n'.join(_text_lines(old_node)), '\n'.join(_text_lines(new_node))))
     if not changed:
         return
     path = Path(root) / '_internal/01_content/page_content.json'
@@ -566,11 +707,18 @@ def sync_human_copy(root, head, key, before, tree):
     page = head['pages'][key]
     title = str((entry or {}).get('title') or page.get('title') or '')
     content = str((entry or {}).get('content') or page.get('input', {}).get('content') or '')
-    for old, new in changed:
+    for old, new, old_joined, new_joined in changed:
         if old and old in title:
             title = title.replace(old, new, 1)
-        if new and new not in content:
-            content = (content.rstrip() + '\n' + new).strip()
+        elif old_joined and old_joined in title:
+            title = title.replace(old_joined, new_joined, 1)
+        if old and old in content:
+            content = content.replace(old, new, 1)
+        elif old_joined and old_joined in content:
+            content = content.replace(old_joined, new_joined, 1)
+        elif new and new not in content and new_joined not in content:
+            addition = new_joined if '\n' in new_joined else new
+            content = (content.rstrip() + '\n' + addition).strip()
     page['title'] = title
     page.setdefault('input', {})
     page['input']['title'] = title
@@ -580,6 +728,12 @@ def sync_human_copy(root, head, key, before, tree):
         entry['content'] = content
         entry['copy_confirmed'] = True
         atomic(path, encoded(data))
+
+
+def _validate_layout_id(layout_id, code='invalid_layout'):
+    if layout_id is not None and (not isinstance(layout_id, str)
+                                  or (layout_id and not LAYOUT_KEY.fullmatch(layout_id))):
+        raise StoreError(code, 'layout_id must be a template layout key')
 
 
 def save_page(root, head, command, browser, prepared_candidate=None):
@@ -595,8 +749,7 @@ def save_page(root, head, command, browser, prepared_candidate=None):
     if layout_id is not None:
         if author != 'model':
             raise StoreError('invalid_layout', 'Only the model records a layout reference')
-        if not isinstance(layout_id, str) or (layout_id and not LAYOUT_KEY.fullmatch(layout_id)):
-            raise StoreError('invalid_layout', 'layout_id must be a template layout key')
+        _validate_layout_id(layout_id, code='invalid_layout')
     protected = copy.deepcopy(current['protected'])
     source_dir = revision_dir(root, current['revision']) if current['revision'] else Path(root) / VIEW
     candidate = command.get('candidate')
@@ -612,7 +765,7 @@ def save_page(root, head, command, browser, prepared_candidate=None):
         raise StoreError('missing_svg', 'A first model save needs a candidate SVG')
     tree = parse_svg(svg)
     if author == 'human':
-        tree = apply_edits(tree, command.get('edits', []), protected)
+        tree = apply_edits(tree, command.get('edits', []), protected, root=root, source_dir=source_dir)
     else:
         authorized = []
         task_id = command.get('task_id')
@@ -623,7 +776,12 @@ def save_page(root, head, command, browser, prepared_candidate=None):
                 raise StoreError('stale_task', 'Rewrite task is not bound to this current revision')
             authorized = page_task.get('rewrite_elements', [])
         effective = with_implicit_geometry(protected, current['svg'])
-        missing = lost_edits(tree, effective, authorized)
+        if candidate:
+            cand_meta = load(Path(candidate).parent / 'candidate.json', {})
+            cand_assets = {a['element_id']: a['sha256'] for a in cand_meta.get('assets', [])}
+        else:
+            cand_assets = {a['element_id']: a['sha256'] for a in current.get('assets', [])}
+        missing = lost_edits(tree, effective, authorized, assets=cand_assets)
         if missing:
             # 把 guard 原样带回去：整页重建时照着它把节点写回来即可，不必再 op=get 猜一遍。
             raise StoreError(
@@ -640,6 +798,16 @@ def save_page(root, head, command, browser, prepared_candidate=None):
         raise StoreError('invalid_notes', 'Speaker notes must be a string')
     record = create_revision(root, key, xml(tree), source_dir, notes, protected, author,
                              parent=current['revision'], origin=command.get('operation_id'))
+    if author == 'human':
+        frozen_by_id = {a['element_id']: a['sha256'] for a in record['assets'] if 'sha256' in a}
+        updated_guard = False
+        for identity, guard in protected.items():
+            if 'asset_sha256' in guard and identity in frozen_by_id and guard['asset_sha256'] != frozen_by_id[identity]:
+                guard['asset_sha256'] = frozen_by_id[identity]
+                updated_guard = True
+        if updated_guard:
+            record['protected'] = protected
+            atomic(revision_dir(root, record['revision']) / 'revision.json', encoded(record))
     page = head['pages'][key]
     view = Path(root) / VIEW / (key + '.svg')
     page['previous_view_sha256'] = digest(view.read_bytes()) if view.is_file() else None
@@ -650,9 +818,8 @@ def save_page(root, head, command, browser, prepared_candidate=None):
     changes = revision_changes(current, record, (revision_dir(root, record['revision']) / 'page.svg').read_text())
     if author == 'human':
         sync_human_copy(root, head, key, current, tree)
-    rendered = command.get('render') is True and author == 'human' and _queue_render(root, key, record['revision'])
     return {'ok': True, 'page_key': key, 'revision': record['revision'], 'saved': True,
-            'rendered': 'queued' if rendered else False, 'notes': notes, 'changes': changes,
+            'rendered': False, 'notes': notes, 'changes': changes,
             'warnings': ['no_change'] if changes['no_change'] else []}
 
 
@@ -676,9 +843,7 @@ def feedback(head, command):
         if not isinstance(item.get('rewrite_elements', []), list):
             raise StoreError('invalid_feedback', 'Rewrite scope must be an element list')
         layout_id = item.get('layout_id')
-        if layout_id is not None and (not isinstance(layout_id, str)
-                                      or (layout_id and not LAYOUT_KEY.fullmatch(layout_id))):
-            raise StoreError('invalid_feedback', 'layout_id must be a template layout key')
+        _validate_layout_id(layout_id, code='invalid_feedback')
     identity = 'task_' + uuid.uuid4().hex
     head['tasks'][identity] = {'task_id': identity, 'scope': scope, 'pages': copy.deepcopy(pages),
                                'template_id': template_id or '',
@@ -732,66 +897,36 @@ def make_snapshot(root, head, purpose, operation_id=None):
                         'human_edits': page['protected'], 'content_delta': delta,
                         'fact_audit_coverage': 'upstream_baseline_only' if delta else 'upstream_binding'})
     manifest = load(Path(root) / '_internal/00_project/page_manifest.json', {})
-    if manifest.get('route', head['route']) != head['route']:
-        raise StoreError('route_changed', 'Project route changed after workbench initialization')
-    upstream = copy.deepcopy(manifest.get('input_binding', head.get('upstream', {})))
-    binding = manifest.get('visual_plan') or manifest.get('visual_contract') or manifest.get('contract')
-    standalone = head.get('input_kind') == 'standalone' and not binding
-    if head['route'] == 'video' and not binding and not standalone:
-        raise StoreError('missing_contract', 'Video snapshot needs the bound visual-plan.json and script.md')
-    if binding:
-        upstream['visual_contract'] = binding
-        declaration = Path(binding.get('path', '')) if isinstance(binding, dict) else None
-        if declaration and declaration.is_file():
-            data = declaration.read_bytes()
-            if binding.get('sha256') and digest(data) != binding['sha256']:
-                raise StoreError('contract_changed', 'Upstream declaration changed; rebind explicitly before packaging')
-            declaration_data = json.loads(data)
-            declared_hash = declaration_data.get('script_hash')
-            if (not binding.get('script_hash') or not declared_hash or binding['script_hash'] != declared_hash):
-                raise StoreError('script_binding_missing', 'Manifest and declaration must carry the same script_hash')
-            atomic(directory / 'upstream/visual-plan.json', data)
-            upstream['visual_plan_snapshot'] = 'upstream/visual-plan.json'
-            script = declaration.parent / 'script.md'
-            if script.is_file():
-                data = script.read_bytes()
-                if binding.get('script_hash') and digest(data) != binding['script_hash']:
-                    raise StoreError('script_changed', 'Script no longer matches declared script_hash')
-                atomic(directory / 'upstream/script.md', data)
-                upstream['script_snapshot'] = 'upstream/script.md'
-                upstream['script_sha256'] = digest(data)
-            elif head['route'] == 'video':
-                raise StoreError('missing_script', 'Video snapshot needs the bound script.md')
-        elif head['route'] == 'video':
-            raise StoreError('missing_contract', 'Video snapshot needs the bound visual-plan.json')
-    # Preserve the exact declaration and script bytes when their recorded paths exist.
+    upstream = copy.deepcopy(manifest.get('upstream') or head.get('upstream') or {})
+    standalone = head.get('input_kind') == 'standalone'
+    # Preserve the exact upstream bytes when their recorded paths exist.
+    def _freeze_upstream_file(source_path, expected_sha):
+        source = Path(source_path)
+        if not source.is_file():
+            return None
+        source_bytes = source.read_bytes()
+        if expected_sha and digest(source_bytes) != expected_sha:
+            raise StoreError('upstream_changed', 'Bound production input changed', path=str(source))
+        destination = directory / 'upstream' / (digest(source_bytes) + '-' + source.name)
+        atomic(destination, source_bytes)
+        return str(destination.relative_to(directory)), digest(destination.read_bytes())
+
     for name, value in list(upstream.items()):
         if isinstance(value, str) and name.endswith(('path', 'file')):
-            source = Path(value)
-            if source.is_file():
-                source_bytes = source.read_bytes()
-                expected = upstream.get(name[:-len('_path')] + '_sha256') if name.endswith('_path') else None
-                if expected and digest(source_bytes) != expected:
-                    raise StoreError('upstream_changed', 'Bound production input changed', path=str(source))
-                destination = directory / 'upstream' / (digest(source_bytes) + '-' + source.name)
-                atomic(destination, source_bytes)
-                upstream[name + '_snapshot'] = str(destination.relative_to(directory))
-                upstream[name + '_sha256'] = digest(destination.read_bytes())
+            expected = upstream.get(name[:-len('_path')] + '_sha256') if name.endswith('_path') else None
+            frozen = _freeze_upstream_file(value, expected)
+            if frozen:
+                upstream[name + '_snapshot'], upstream[name + '_sha256'] = frozen
+        elif isinstance(value, dict) and value.get('present') and isinstance(value.get('path'), str):
+            frozen = _freeze_upstream_file(value['path'], value.get('sha256'))
+            if frozen:
+                value['path_snapshot'], value['path_sha256'] = frozen
     snapshot = {'version': 'svg-workbench-snapshot/1', 'snapshot_id': identity, 'created_at': now(),
-                'purpose': purpose, 'route': head['route'], 'order': list(head['order']), 'pages': records,
+                'purpose': purpose, 'route': 'slides', 'order': list(head['order']), 'pages': records,
                 'upstream': upstream, 'operation_id': operation_id,
                 'canvas': project_frame(root).as_dict(),
                 'input_kind': 'standalone' if standalone else 'production'}
     snapshot['content_binding'] = 'changed_needs_check' if any(p['content_delta'] for p in records) else 'baseline'
-    if binding and upstream.get('visual_plan_snapshot'):
-        declarations = declaration_data.get('screens', declaration_data.get('blueprints', []))
-        declared = [item.get('screen_id', item.get('blueprint_id')) for item in declarations]
-        snapshot['collection_delta'] = {'added': [key for key in head['order'] if key not in declared],
-                                        'removed': [key for key in declared if key not in head['order']]}
-        if any(snapshot['collection_delta'].values()):
-            snapshot['content_binding'] = 'changed_needs_check'
-    if head['route'] == 'video' and standalone:
-        snapshot['content_binding'] = 'unbound'
     atomic(directory / 'snapshot.json', encoded(snapshot))
     atomic(directory / 'snapshot.sha256', digest(encoded(snapshot)).encode())
     return {**snapshot, 'root': str(directory), 'path': str(directory / 'snapshot.json'), 'ok': True}
@@ -836,16 +971,11 @@ def load_snapshot(root, path):
         checked(page['svg'], page['svg_sha256'])
         assets(page.get('assets', []))
     upstream = data.get('upstream', {})
-    binding = upstream.get('visual_contract', {})
-    standalone = data.get('input_kind') == 'standalone' and data.get('content_binding') == 'unbound' and not binding
-    if data.get('route') == 'video' and not standalone:
-        plan_path = checked(upstream.get('visual_plan_snapshot', ''), binding.get('sha256'))
-        script_path = checked(upstream.get('script_snapshot', ''), binding.get('script_hash'))
-        if json.loads(plan_path.read_bytes()).get('script_hash') != digest(script_path.read_bytes()):
-            raise StoreError('damaged_snapshot', 'Declaration and script snapshot binding differ')
     for name, value in upstream.items():
-        if name.endswith('_snapshot') and name not in ('visual_plan_snapshot', 'script_snapshot'):
+        if name.endswith('_snapshot'):
             checked(value, upstream.get(name[:-len('_snapshot')] + '_sha256'))
+        elif isinstance(value, dict) and value.get('path_snapshot'):
+            checked(value['path_snapshot'], value.get('path_sha256'))
     return {**data, 'ok': True, 'path': str(path), 'root': str(path.parent)}
 
 
@@ -903,9 +1033,7 @@ def add_page(root, head, command, prepared_candidate, operation_id):
     if before is not None and before not in head['order']:
         raise StoreError('unknown_page', 'before_page_key is not in the current order')
     layout_id = command.get('layout_id')
-    if layout_id is not None and (not isinstance(layout_id, str)
-                                  or (layout_id and not LAYOUT_KEY.fullmatch(layout_id))):
-        raise StoreError('invalid_layout', 'layout_id must be a template layout key')
+    _validate_layout_id(layout_id, code='invalid_layout')
     tree = parse_svg(candidate.read_text())
     record = create_revision(root, key, xml(tree), candidate.parent, page_input['notes'], {}, 'model', None, operation_id)
     head['pages'][key] = {'revision': record['revision'], 'baseline_revision': record['revision'],
@@ -963,11 +1091,12 @@ def commit(root, command, browser=False):
                 raise StoreError('inactive_task', 'Only a pending task is an active modification instruction')
             return {'ok': True, 'task': copy.deepcopy(task)}
         if op == 'get':
-            value = page_value(root, head, command.get('page_key'))
+            key = command.get('page_key')
+            value = page_value(root, head, key)
             requested = command.get('revision')
             if requested:
                 record = revision_record(root, requested)
-                if record['page_key'] != command.get('page_key'):
+                if record['page_key'] != key:
                     raise StoreError('invalid_revision', 'Revision belongs to another page')
                 directory = revision_dir(root, requested)
                 value = {**record, 'svg': (directory / 'page.svg').read_text(),
@@ -978,7 +1107,8 @@ def commit(root, command, browser=False):
                 record = revision_record(root, revision)
                 history.append({k: record[k] for k in ('revision', 'parent', 'author', 'created_at')})
                 revision = record['parent']
-            return {**value, 'history': history, 'ok': True}
+            inline_svg = prepare_inline_svg(root, key, value)
+            return {**value, 'inline_svg': inline_svg, 'history': history, 'ok': True}
         identity = command.get('operation_id')
         if not isinstance(identity, str) or not KEY.fullmatch(identity):
             raise StoreError('invalid_operation', 'Writes need a stable operation_id')
@@ -1111,15 +1241,159 @@ def record_render(root, key, revision, png, renderer):
         return result
 
 
-def main():
+_UNSET = object()
+
+
+def _build_cli_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--root', default=argparse.SUPPRESS)
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', required=True)
+    parser.add_argument('--root')
     parser.add_argument('--command-json', action='store_true', help='Read JSON command from stdin')
     parser.add_argument('--browser', action='store_true', help='Restricted human transport mode')
     parser.add_argument('--state', action='store_true')
-    args = parser.parse_args()
+
+    subparsers = parser.add_subparsers(dest='subcommand')
+
+    sub_state = subparsers.add_parser('state', parents=[common], help='Read store state')
+    sub_state.add_argument('--browser', action='store_true', default=argparse.SUPPRESS)
+
+    sub_get = subparsers.add_parser('get', parents=[common], help='Get page SVG, inline_svg, and history')
+    sub_get.add_argument('--page', '--page-key', dest='page_key', required=True)
+    sub_get.add_argument('--revision')
+
+    sub_checkout = subparsers.add_parser('checkout', parents=[common], help='Check out a page candidate SVG')
+    sub_checkout.add_argument('--page', '--page-key', dest='page_key', required=True)
+    sub_checkout.add_argument('--operation-id')
+
+    sub_save = subparsers.add_parser('save', parents=[common], help='Commit a model page revision')
+    sub_save.add_argument('--page', '--page-key', dest='page_key', required=True)
+    sub_save.add_argument('--file', '--candidate', dest='candidate')
+    sub_save.add_argument('--base-revision', default=_UNSET)
+    sub_save.add_argument('--notes')
+    sub_save.add_argument('--layout-id')
+    sub_save.add_argument('--task-id')
+    sub_save.add_argument('--operation-id')
+
+    sub_add = subparsers.add_parser('add-page', parents=[common], help='Add a new page to the store')
+    sub_add.add_argument('--page', '--page-key', dest='page_key', required=True)
+    sub_add.add_argument('--file', '--candidate', dest='candidate', required=True)
+    sub_add.add_argument('--title')
+    sub_add.add_argument('--content', default='')
+    sub_add.add_argument('--notes', default='')
+    sub_add.add_argument('--mode', choices=('讲', '读'), default='读')
+    sub_add.add_argument('--source-assets', nargs='*', default=[])
+    sub_add.add_argument('--copy-confirmed', action='store_true')
+    sub_add.add_argument('--before', '--before-page-key', dest='before_page_key')
+    sub_add.add_argument('--layout-id')
+    sub_add.add_argument('--base-order', nargs='*', default=_UNSET)
+    sub_add.add_argument('--operation-id')
+
+    sub_del = subparsers.add_parser('delete-page', parents=[common], help='Delete a page from the store')
+    sub_del.add_argument('--page', '--page-key', dest='page_key', required=True)
+    sub_del.add_argument('--base-revision', default=_UNSET)
+    sub_del.add_argument('--base-order', nargs='*', default=_UNSET)
+    sub_del.add_argument('--operation-id')
+
+    sub_resolve = subparsers.add_parser('resolve', parents=[common], help='Resolve a pending feedback task')
+    sub_resolve.add_argument('--task-id', required=True)
+    sub_resolve.add_argument('--note', required=True)
+    sub_resolve.add_argument('--results')
+    sub_resolve.add_argument('--result', action='append', default=[], help='Page result mapping page_key=revision')
+    sub_resolve.add_argument('--operation-id')
+
+    return parser
+
+
+def _resolve_base_revision(args):
+    if args.base_revision is _UNSET:
+        return get_page(args.root, args.page_key)['revision']
+    return None if args.base_revision == 'null' else args.base_revision
+
+
+def _command_from_args(args):
+    sub = args.subcommand
+    if not sub:
+        return json.load(sys.stdin) if args.command_json else {'op': 'state'}
+    if sub == 'state':
+        return {'op': 'state'}
+    if sub == 'get':
+        cmd = {'op': 'get', 'page_key': args.page_key}
+        if args.revision:
+            cmd['revision'] = args.revision
+        return cmd
+    op_id = getattr(args, 'operation_id', None) or ('op_' + uuid.uuid4().hex)
+    if sub == 'checkout':
+        return {'op': 'checkout', 'operation_id': op_id, 'page_key': args.page_key}
+    if sub == 'save':
+        base_rev = _resolve_base_revision(args)
+        cmd = {'op': 'save', 'operation_id': op_id, 'page_key': args.page_key,
+               'author': 'model', 'base_revision': base_rev}
+        if args.candidate is not None:
+            cmd['candidate'] = args.candidate
+        if args.notes is not None:
+            cmd['notes'] = args.notes
+        if args.layout_id is not None:
+            cmd['layout_id'] = args.layout_id
+        if args.task_id is not None:
+            cmd['task_id'] = args.task_id
+        return cmd
+    if sub == 'add-page':
+        base_order = ensure(args.root)['order'] if args.base_order is _UNSET else list(args.base_order)
+        cmd = {
+            'op': 'add_page',
+            'operation_id': op_id,
+            'candidate': args.candidate,
+            'base_order': base_order,
+            'page': {
+                'page_key': args.page_key,
+                'title': args.title or args.page_key,
+                'content': args.content,
+                'notes': args.notes,
+                'mode': args.mode,
+                'source_assets': list(args.source_assets),
+                'copy_confirmed': bool(args.copy_confirmed),
+            },
+        }
+        if args.before_page_key is not None:
+            cmd['before_page_key'] = args.before_page_key
+        if args.layout_id is not None:
+            cmd['layout_id'] = args.layout_id
+        return cmd
+    if sub == 'delete-page':
+        base_rev = _resolve_base_revision(args)
+        base_order = ensure(args.root)['order'] if args.base_order is _UNSET else list(args.base_order)
+        return {'op': 'delete_page', 'operation_id': op_id, 'page_key': args.page_key,
+                'base_revision': base_rev, 'base_order': base_order}
+    if sub == 'resolve':
+        results = {}
+        if args.results:
+            try:
+                parsed = json.loads(args.results)
+            except json.JSONDecodeError as error:
+                raise StoreError('invalid_result', f'Invalid --results JSON: {error}') from error
+            if not isinstance(parsed, dict):
+                raise StoreError('invalid_result', '--results must be a JSON object')
+            results.update(parsed)
+        for item in args.result:
+            if '=' not in item:
+                raise StoreError('invalid_result', 'Each --result must be page_key=revision')
+            key, rev = item.split('=', 1)
+            results[key.strip()] = rev.strip()
+        return {'op': 'resolve', 'operation_id': op_id, 'task_id': args.task_id,
+                'results': results, 'note': args.note}
+    raise StoreError('invalid_command', f'Unknown subcommand: {sub}')
+
+
+def main(argv=None):
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+    if not args.root:
+        parser.error('the following arguments are required: --root')
     try:
-        result = commit(args.root, json.load(sys.stdin) if args.command_json else {'op': 'state'}, args.browser)
+        command = _command_from_args(args)
+        result = commit(args.root, command, args.browser)
     except (StoreError, OSError, ValueError) as error:
         result = {'ok': False, 'code': getattr(error, 'code', 'io_error'), 'error': str(error),
                   **getattr(error, 'details', {})}

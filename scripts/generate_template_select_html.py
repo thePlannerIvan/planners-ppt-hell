@@ -8,6 +8,7 @@ primitive，最终模板仍走 `00_template_review.html` 的逐版式批准。
 """
 
 import argparse
+import html
 import json
 import shlex
 import sys
@@ -16,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'template'))
-from generate_template_review_html import assemble_review_html  # noqa: E402
+from lib.review_html_builder import build_review_html  # noqa: E402
 from project_state import PROJECT, read, sha, write  # noqa: E402
 from scaffold_template_pack import USE_FOR  # noqa: E402
 
@@ -35,7 +36,7 @@ def slot_svg(slots):
             continue
         if width <= 0 or height <= 0:
             continue
-        role = str(slot.get('role') or 'other')
+        role = html.escape(str(slot.get('role') or 'other'))
         parts.append(
             f'<rect x="{x}" y="{y}" width="{width}" height="{height}" rx="4" '
             f'fill="rgba(0,82,217,.08)" stroke="var(--dsw-static-blue-500)" stroke-width="3"/>')
@@ -69,8 +70,18 @@ def generate(root):
     if not families:
         raise ValueError('layout_catalog.json has no used families; run extract_template_pack.py on a .pptx first')
     previous = read(project / 'layout_selection.json', {})
-    chosen = set((previous.get('families') or {}).keys()) if previous.get('families') else set()
-    has_previous = bool(previous.get('families'))
+    if isinstance(previous.get('selected'), list):
+        chosen = {str(k) for k in previous['selected']}
+        has_previous = True
+    elif isinstance(previous.get('families'), dict) and previous['families']:
+        chosen = {
+            str(k) for k, v in previous['families'].items()
+            if isinstance(v, dict) and v.get('selected') is not False
+        }
+        has_previous = True
+    else:
+        chosen = set()
+        has_previous = False
     visuals = root / PROJECT / 'template_visuals'
     declared = read(pack / 'layouts.json', {})
     previews = {
@@ -108,6 +119,9 @@ def generate(root):
             'usage': item.get('usage') or 0,
             'source_pages': item.get('source_pages') or [],
             'slots': item.get('slots') or [],
+            'slot_count': len(item.get('slots') or []),
+            'use_for': USE_FOR.get(family, '其他结构'),
+            'layout_names': item.get('layout_names') or [],
         })
 
     review_id = uuid.uuid4().hex
@@ -124,7 +138,7 @@ def generate(root):
         'pages': pages,
     }
     out = root / ENTRY
-    out.write_text(assemble_review_html(data), encoding='utf-8')
+    out.write_text(build_review_html('template-select', data), encoding='utf-8')
     write(project / SNAPSHOT, {
         'review_id': review_id,
         'catalog_sha256': data['catalog_sha256'],

@@ -1,8 +1,8 @@
-"""模板审阅面（`layout_id`）的回归网 —— 这个面接缝之前**只有服务器的生命周期测试**。
+"""模板审阅面（`layout_id`）的回归网。
 
 分两层，别混：
   · 这一份是**机制**（surface 落地 / 页面结构 / 收件矩阵 / 幂等 / 陈旧 / 无插件宿主跑通），
-    用的是自造的最小 fidelity **夹具**（明确标注：它不是"真项目"）；
+    用的是自造的最小 v2 `template_pack` **夹具**（明确标注：它不是"真项目"）；
   · **结论**那一层用真项目跑，见 `test_template_review_browser.py`（它拷一份用户项目区的真项目，
     在副本上跑，原项目只读）——夹具证明不了"真项目的模板真能审"。
 
@@ -36,22 +36,25 @@ CANVAS = ('<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" da
 
 
 class TemplateFixture(unittest.TestCase):
-    """最小 fidelity 夹具：**造出来的**，只用来测机制（结论用真项目跑）。"""
+    """最小 v2 `template_pack` 夹具：**造出来的**，只用来测机制（结论用真项目跑）。"""
 
     def setUp(self):
+        from PIL import Image
         self.temp = Path(tempfile.mkdtemp(prefix='template-surface-'))
         self.root = self.temp / 'project'
         project = self.root / PROJECT
-        (project / 'fidelity_template' / 'layout_canvases').mkdir(parents=True)
-        self.layouts = ['content_base', 'closing_dark']
-        registry = {'layouts': {
-            layout: {'canvas_file': f'layout_canvases/{layout}.svg',
-                     'required_components': ['title'], 'optional_components': []}
-            for layout in self.layouts}}
-        write(project / 'fidelity_template' / 'template_registry.json', registry)
-        for index, layout in enumerate(self.layouts):
-            (project / 'fidelity_template' / 'layout_canvases' / f'{layout}.svg').write_text(
+        pack = project / 'template_pack'
+        (pack / 'primitives').mkdir(parents=True)
+        (pack / 'anchors').mkdir(parents=True)
+        (pack / 'tokens.css').write_text(':root { --bg: #ffffff; --ink: #111111; }\n', encoding='utf-8')
+        (pack / 'SPEC.md').write_text('# Fixture Pack\n\n| Role | Token |\n|---|---|\n| Ink | `--ink` |\n', encoding='utf-8')
+        (pack / 'skyline_shell.svg').write_text(CANVAS.replace('{title}', 'Shell'), encoding='utf-8')
+        self.primitive_names = ['p01_content_base', 'p02_closing_dark']
+        self.layouts = ['skyline_shell.svg', *(f'primitives/{name}.svg' for name in self.primitive_names)]
+        for index, name in enumerate(self.primitive_names):
+            (pack / 'primitives' / f'{name}.svg').write_text(
                 CANVAS.replace('{title}', f'Layout {index + 1}'), encoding='utf-8')
+            Image.new('RGB', (192, 108), 'white').save(pack / 'anchors' / f'{name}.png')
         write(project / 'template_profile.json', {'structural_extraction': {'assets': [], 'native_shapes': []}})
         write(project / 'template_asset_registry.json', {'reviewed_source_ids': []})
 
@@ -150,78 +153,24 @@ class TemplateSurfaceTests(TemplateFixture):
 
 
 class TemplatePublishGateTests(TemplateFixture):
-    """**夹具层**：把发布闸门"全通过 → 放行"那个分支真的跑到。
-
-    为什么单独一条：这一片的代码刚刚在两处红里被证明最容易藏"只认旧写者／只认旧来源"，
-    而那个分支此前**没有任何测试执行过**（磁盘上也没有项目能走到它 —— 闸门要
-    `template_visuals/*.png` 非空，唯一的真项目是库模板路径）。所以这里**造一个满足闸门的夹具**
-    把它跑到，并标明：**这一条是夹具层的验证**（验证 16：假输入要标明类别）；
-    结论那一层仍然只有真项目才算数（`test_template_review_browser.py`）。
-    """
+    """**夹具层**：把发布闸门"全通过 → 放行"那个分支真的跑到。"""
 
     def satisfy_the_gate(self):
-        """把闸门要的几样都造齐：锁层 canvas ＋ 完整自审 ＋ 非空 template_visuals ＋ 预览清单。"""
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'template'))
-        from canvas_frame import FRAME_H_INT, FRAME_W_INT
-        from layout_canvas import TEMPLATE_CANVAS_VERSION, locked_sha256
+        """把闸门要的几样都造齐：完整 v2 template_pack + 源模板渲染页。"""
         from PIL import Image
         project = self.root / PROJECT
-        fidelity = project / 'fidelity_template'
-        registry = read(fidelity / 'template_registry.json', {})
-        # canvas：锁层 + 这一代声明（`registry_canvases_ready` 三条都要）
-        registry['components'] = [{'component_id': 'title', 'source_pages': [1]}]
-        for layout in self.layouts:
-            canvas = fidelity / 'layout_canvases' / f'{layout}.svg'
-            canvas.write_text(
-                f'<svg xmlns="http://www.w3.org/2000/svg" width="{FRAME_W_INT}" height="{FRAME_H_INT}" '
-                f'data-template-canvas-version="{TEMPLATE_CANVAS_VERSION}">'
-                f'<rect data-template-lock="bg" x="0" y="0" width="{FRAME_W_INT}" height="{FRAME_H_INT}" fill="#ffffff"/>'
-                f'<text x="120" y="200" font-size="48">{layout}</text></svg>', encoding='utf-8')
-            registry['layouts'][layout]['locked_sha256'] = locked_sha256(canvas)
-        write(fidelity / 'template_registry.json', registry)
-        write(project / 'template_worker_result.json', {'approved_components': [{'component_id': 'title'}]})
-        write(project / 'page_manifest.json', {'version': '5.0', 'template_intake': {'mode': 'fidelity'}})
-        # 源模板渲染页（非空）+ 它的清单
+        write(project / 'page_manifest.json', {'version': '5.0', 'route': 'slides'})
         visuals = project / 'template_visuals'
         visuals.mkdir(parents=True, exist_ok=True)
         Image.new('RGB', (1920, 1080), 'white').save(visuals / 'page_001.png')
         write(visuals / 'visual_manifest.json', {'pages': [{'page': 1, 'image': 'page_001.png'}]})
-        # canvas 预览（每个 layout 一张 PNG）+ 预览清单
-        previews = fidelity / 'canvas_previews' / 'pages'
-        previews.mkdir(parents=True, exist_ok=True)
-        generated = []
-        for layout in self.layouts:
-            target = previews / f'{layout}.png'
-            Image.new('RGB', (FRAME_W_INT, FRAME_H_INT), 'white').save(target)
-            generated.append(str(target.relative_to(fidelity / 'canvas_previews')))
-        Image.new('RGB', (FRAME_W_INT, FRAME_H_INT), 'white').save(fidelity / 'canvas_previews' / 'full_deck_contact_sheet.png')
-        write(fidelity / 'canvas_previews' / 'png_manifest.json',
-              {'png_dir': '.', 'generated_files': generated, 'all_valid_size': True})
-        # 完整的看图自审：逐 layout 的证据 + 三份哈希
-        import hashlib
-        digest = lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
-        def hashes(paths):
-            return {Path(one).name: digest(one) for one in sorted(paths) if Path(one).is_file()}
-        write(project / 'template_canvas_self_review.json', {
-            'status': 'completed', 'vision_available': True,
-            'source_contact_sheet_viewed': True, 'canvas_contact_sheet_viewed': True,
-            'inspection_rounds': 1, 'source_pages_reviewed': ['page_001'],
-            'layouts': {layout: {'canvas_png_reviewed': True, 'compared_source_pages': ['page_001'],
-                                 'usable': True, 'visual_similarity': 'pass', 'must_fix': [],
-                                 'retained_features': ['锁层底板']} for layout in self.layouts},
-            'evidence': {
-                'source_png_sha256': hashes(visuals.glob('*.png')),
-                'canvas_png_sha256': hashes((fidelity / 'canvas_previews').rglob('*.png')),
-                'canvas_svg_sha256': hashes((fidelity / 'layout_canvases').glob('*.svg')),
-            },
-        })
 
     def test_the_all_pass_branch_of_the_publish_gate_runs(self):
-        self.satisfy_the_gate()          # 真实顺序：模板先建好、先自审完，再生成审阅页
+        self.satisfy_the_gate()          # 真实顺序：模板先建好，再生成审阅页
         self.generate()
         document = self.document(name='夹具模板')
         errors, summary = template_feedback.validate(self.root, document)
-        self.assertEqual(errors, [], '三道门都满足时，全部通过必须被放行')
+        self.assertEqual(errors, [], '满足门禁时，全部通过必须被放行')
         self.assertTrue(summary['all_pass'])
         self.submit(document)
         import template_library
@@ -243,8 +192,9 @@ class TemplatePublishGateTests(TemplateFixture):
             finally:
                 template_library.LIBRARY_ROOT = original
             self.assertEqual(manifest['status'], 'approved')
+            self.assertEqual(manifest['schema'], 'planner.multimodal-template-pack.v2')
             self.assertTrue((Path(library) / manifest['template_id'] / 'manifest.json').is_file())
-            self.assertTrue((Path(library) / manifest['template_id'] / 'fidelity_template' / 'template_registry.json').is_file())
+            self.assertTrue((Path(library) / manifest['template_id'] / 'tokens.css').is_file())
 
 
 class TemplateIntakeTests(TemplateFixture):
@@ -252,7 +202,10 @@ class TemplateIntakeTests(TemplateFixture):
         """页面写什么都不算数：`approved` 由 Skill 按 layouts 重算。"""
         self.generate()
         # 一份**说谎**的提交：layouts 里有一个 discard，却自称 approved
-        intake = self.submit(self.document({self.layouts[0]: ('discard', '这个版式不要'), self.layouts[1]: ('pass', '')}))
+        intake = self.submit(self.document({
+            layout: ('discard', '这个版式不要') if idx == 0 else ('pass', '')
+            for idx, layout in enumerate(self.layouts)
+        }))
         written = read(template_feedback.feedback_path(self.root))
         self.assertFalse(written['approved'], '有一个 discard 就不可能 all_pass')
         self.assertFalse(written['all_approved'])
@@ -264,10 +217,10 @@ class TemplateIntakeTests(TemplateFixture):
         self.generate()
         cases = [
             (self.document(action='maybe'), 'submission_action must be submit_batch or approve_all'),
-            (self.document({'content_base': ('pass', '')}), 'feedback must cover the exact layout set'),
-            (self.document({'content_base': ('revise', ''), 'closing_dark': ('pass', '')}),
+            (self.document({self.layouts[0]: ('pass', '')}), 'feedback must cover the exact layout set'),
+            (self.document({self.layouts[0]: ('revise', ''), self.layouts[1]: ('pass', ''), self.layouts[2]: ('pass', '')}),
              'each revised layout requires per-layout or overall feedback'),
-            (self.document(action='approve_all', decisions={'content_base': ('discard', 'x'), 'closing_dark': ('pass', '')}),
+            (self.document(action='approve_all', decisions={self.layouts[0]: ('discard', 'x'), self.layouts[1]: ('pass', ''), self.layouts[2]: ('pass', '')}),
              'approve_all requires every layout to pass'),
             (self.document(name=''), 'all-pass requires a template name'),
         ]
@@ -276,9 +229,10 @@ class TemplateIntakeTests(TemplateFixture):
                 errors, _ = template_feedback.validate(self.root, document)
                 self.assertTrue([one for one in errors if expected in one],
                                 f'要报出这条原文：{expected}；实得 {errors}')
-        # fidelity 那两道门：夹具的 canvas 没有锁层 hash / 自审证据 → 全部通过时如实拒绝
+        # 非法 tokens.css 必须被 v2 pack 校验拦下
+        (self.root / PROJECT / 'template_pack' / 'tokens.css').write_text('/* empty */', encoding='utf-8')
         errors, _ = template_feedback.validate(self.root, self.document(name='夹具模板'))
-        self.assertTrue([one for one in errors if 'visual gate' in one], f'要报出视觉门未过：{errors}')
+        self.assertTrue([one for one in errors if 'v2 template_pack' in one], f'要报出 v2 template_pack 校验失败：{errors}')
 
     def test_a_submission_is_consumed_once(self):
         self.generate()
@@ -298,7 +252,7 @@ class TemplateIntakeTests(TemplateFixture):
         self.assertEqual(provenance['html_sha256'], sha(self.root / '00_template_review.html'))
         self.assertEqual(provenance['png_sha256'], {}, '夹具没有源模板渲染页 → 空（发布闸门会因此拒绝）')
         package = provenance['template_package_sha256']
-        self.assertIn(f'{PROJECT}/fidelity_template/template_registry.json', package)
+        self.assertIn(f'{PROJECT}/template_pack/tokens.css', package)
         self.assertEqual(len([k for k in package if k.endswith('.svg')]), len(self.layouts))
 
     def test_a_stale_approval_is_flagged_and_gets_no_binding(self):
@@ -322,13 +276,113 @@ class TemplateIntakeTests(TemplateFixture):
         这是这次改掉的那件事（一处事实只有一个来源）：页面按 registry 渲染，收件却按 manifest 推。
         """
         self.generate()
-        document = self.document({self.layouts[0]: ('revise', '标题下移 8px'), self.layouts[1]: ('pass', '')})
+        document = self.document({self.layouts[0]: ('revise', '标题下移 8px'), self.layouts[1]: ('pass', ''), self.layouts[2]: ('pass', '')})
         errors, summary = template_feedback.validate(self.root, document)
         self.assertEqual(errors, [], '按快照推（与页面同源）= 通过')
         self.assertEqual(summary['expected_layouts'], self.layouts)
         old_errors, _ = template_feedback.validate(self.root, document, expected=['reference_system'])
         self.assertEqual(old_errors, ['feedback must cover the exact layout set with pass/discard/revise decisions'],
                          '旧规则必须红 —— 否则这条对照没有牙')
+
+
+class TemplateBundleAndAnnotationTests(TemplateFixture):
+    def test_template_and_select_bundles_exclude_slides_only_modules(self):
+        from generate_template_review_html import assemble_review_html
+        from generate_template_select_html import generate as generate_select
+        from test_scaffold_template_pack import make_deck, make_facts, make_visuals
+        from layout_catalog import catalog_from_pptx, write_catalog
+        from scaffold_template_pack import scaffold
+
+        self.generate()
+        review_html = (self.root / '00_template_review.html').read_text(encoding='utf-8')
+
+        # Build catalog + scaffold so generate_select runs cleanly
+        source = self.temp / 'deck.pptx'
+        make_deck(source)
+        visuals = self.root / PROJECT / 'template_visuals'
+        make_visuals(visuals)
+        write_catalog(self.root, catalog_from_pptx(source))
+        (self.root / PROJECT / 'template_pack' / 'extraction_facts.json').write_text(
+            json.dumps(make_facts(source, visuals), ensure_ascii=False), encoding='utf-8')
+        scaffold(self.root)
+        select_html = generate_select(self.root).read_text(encoding='utf-8')
+
+        slides_only_markers = (
+            'function syncFromHost',
+            'function updateFindMatches',
+            'function stepFontSize',
+            'function openTemplateGallery',
+            'function savePage',
+            'function initSelectionEdit',
+        )
+        for marker in slides_only_markers:
+            self.assertNotIn(marker, review_html, f'template review bundle must exclude {marker}')
+            self.assertNotIn(marker, select_html, f'template select bundle must exclude {marker}')
+
+        self.assertIn('function hitTestSvgElements', review_html, 'template review must include core annotations module')
+        self.assertNotIn('function hitTestSvgElements', select_html, 'template select should not bundle annotations')
+        self.assertNotIn('function drawRail', select_html, 'template select single-screen grid should not bundle left rail')
+
+        # Also check assemble_review_html directly for both routes
+        bare_tpl = assemble_review_html({'project': 'T', 'route': 'template', 'order': [], 'pages': []})
+        bare_sel = assemble_review_html({'project': 'S', 'route': 'template-select', 'order': [], 'pages': []})
+        for marker in slides_only_markers:
+            self.assertNotIn(marker, bare_tpl)
+            self.assertNotIn(marker, bare_sel)
+
+    def test_template_review_stamps_data_review_id_on_primitive_elements_for_hit_testing(self):
+        import xml.etree.ElementTree as ET
+        self.generate()
+        page_html = (self.root / '00_template_review.html').read_text(encoding='utf-8')
+        data = json.loads(page_html.split('const data=', 1)[1].split(';\nlet pageOrder', 1)[0])
+        markup = data['pages'][1]['svgMarkup']
+        svg = ET.fromstring(markup)
+        texts = [el for el in svg.iter() if el.tag.split('}')[-1] == 'text']
+        rects = [el for el in svg.iter() if el.tag.split('}')[-1] == 'rect']
+        self.assertTrue(texts and all(el.get('data-review-id') for el in texts),
+                        'Template SVG text elements must carry data-review-id for spatial annotation hit-testing')
+        self.assertTrue(rects and all(el.get('data-review-id') for el in rects),
+                        'Template SVG rect elements must carry data-review-id for spatial annotation hit-testing')
+
+    def test_template_feedback_validates_and_preserves_spatial_annotations(self):
+        self.generate()
+        doc = self.document({
+            self.layouts[0]: ('revise', ''),
+            self.layouts[1]: ('pass', ''),
+            self.layouts[2]: ('pass', ''),
+        })
+        doc['layouts'][self.layouts[0]]['annotations'] = [
+            {'id': 'ann-1', 'x': 0.1, 'y': 0.15, 'w': 0.3, 'h': 0.2,
+             'text': '标题字号偏小', 'targets': [{'review_id': 'tpl_2', 'tag': 'text', 'text': 'Layout 1'}]}
+        ]
+        errors, summary = template_feedback.validate(self.root, doc)
+        self.assertEqual(errors, [], f'Revise with spatial annotations must satisfy feedback check, got {errors}')
+        self.assertEqual(summary['annotated_layouts'], [self.layouts[0]])
+        self.assertEqual(summary['annotation_count'], 1)
+
+        intake = self.submit(doc)
+        self.assertEqual(intake['errors'], [])
+        written = read(template_feedback.feedback_path(self.root))
+        self.assertEqual(len(written['layouts'][self.layouts[0]]['annotations']), 1)
+        self.assertEqual(written['layouts'][self.layouts[0]]['annotations'][0]['text'], '标题字号偏小')
+
+        # Malformed annotation must be rejected
+        bad = self.document({
+            self.layouts[0]: ('revise', '需要修改'),
+            self.layouts[1]: ('pass', ''),
+            self.layouts[2]: ('pass', ''),
+        })
+        bad['layouts'][self.layouts[0]]['annotations'] = [{'x': 0.1, 'y': 0.1, 'w': 0, 'h': 0.2, 'text': ''}]
+        bad_errors, _ = template_feedback.validate(self.root, bad)
+        self.assertTrue(any('annotation' in err for err in bad_errors), f'Malformed annotation must fail: {bad_errors}')
+
+    def test_slot_svg_escapes_xml_special_characters_in_role(self):
+        import xml.etree.ElementTree as ET
+        from generate_template_select_html import slot_svg
+        svg_text = slot_svg([{'x': 10, 'y': 20, 'width': 300, 'height': 100, 'role': 'title & <subtitle>'}])
+        parsed = ET.fromstring(svg_text)
+        texts = [el.text for el in parsed.iter() if el.tag.split('}')[-1] == 'text']
+        self.assertEqual(texts, ['title & <subtitle>'])
 
 
 if __name__ == '__main__':

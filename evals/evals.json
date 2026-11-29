@@ -4,12 +4,12 @@
       "id": "autonomous",
       "prompt": "把这份已批准逐页稿做成一套幻灯片画面，没有模板，你自行设计，最后整套打开给我看。",
       "must_do": [
-        "沿用论点",
-        "运行 check 并实际查看逐页 PNG 大图",
-        "默认停在打开整套视觉审阅工作台（review）交付给人看"
+        "沿用论点并执行动态双密度（高密台账/网格或低密聚光灯）页面构图",
+        "运行 check 并实际查看逐页 PNG 大图（含双向文案对表与布局防线校验）",
+        "默认停在打开并交付 SVG 视觉工作台（review）等待审阅"
       ],
       "must_not_do": [
-        "在用户未明确要求导出 .pptx 文件时擅自运行 export",
+        "在用户未明确要求导出时擅自运行 export",
         "独立Layout审批",
         "强制子Agent",
         "逐批问批准"
@@ -19,17 +19,17 @@
       "id": "image_source",
       "prompt": "把这个带图的Word方案做成PPT，保留证据图和数据条件。",
       "must_do": [
-        "资产登记及用途判断",
-        "图片等比",
+        "资产登记及用途判断（unused_assets 须写原因）",
+        "图片等比（xMidYMid meet 或 slice，禁止 none）",
         "数字来源与限定条件保留"
       ]
     },
     {
       "id": "bypage_material_intake",
-      "prompt": "把这批不是 PPT 的研究资料做成可编辑 PPT，先完成内容理解和完整逐页稿，再进入视觉制作。",
+      "prompt": "把这批不是 PPT 的研究资料做成幻灯片，先完成内容理解和完整逐页稿，再进入视觉制作。",
       "must_do": [
-        "按资料复杂度整理内容；多源研究或需要完整来源审阅时调用 planners-bypage",
-        "完成可用于设计的逐页稿与资产整理后再开始画面制作",
+        "按资料复杂度整理内容；多源研究或需要完整来源审阅时调用 planners-bypage 交付 planners-doc/2",
+        "接入 by-page.md 时由统一门禁校验 fact-audit.json 与 by-page.assets.json 绑定",
         "保留来源、数字限定条件和图片语义作用"
       ],
       "must_not_do": [
@@ -42,8 +42,8 @@
       "id": "brand",
       "prompt": "按这个品牌模板制作，标志和背景要直接复用。",
       "must_do": [
-        "真实复用",
-        "锁层与兼容检查"
+        "真实复用模板 tokens、SPEC 与 primitives",
+        "风格一致性与原语检查"
       ],
       "must_not_do": [
         "近似重画冒充复用"
@@ -51,97 +51,37 @@
     },
     {
       "id": "revision",
-      "prompt": "这页重排，换成我上传的图片，并处理框选的两个问题。",
+      "prompt": "处理我在工作台画布上做的 Selection 改字和即时换图，并落实我用 Annotation 空间批注提交的两个返修意见。",
       "must_do": [
-        "统一创作返修",
-        "逐项反馈落实",
-        "当前版本重新审阅"
-      ]
-    },
-    {
-      "id": "resume",
-      "prompt": "继续这个中断的项目，完成可编辑PPT。",
-      "must_do": [
-        "恢复版本",
-        "缺图阻断",
-        "导出后复核"
+        "保留用户画布 Selection 直改文字与坐标 guards 及 kind=image 冻结资产",
+        "逐项落实 Annotation 空间批注反馈，必要时在命中文字授权范围内改写",
+        "执行双向 copy_audit（新增与遗漏检测）、resolve 任务并刷新工作台"
       ],
       "must_not_do": [
-        "重新初始化覆盖",
-        "旧版项目混用新状态机"
+        "静默覆盖受 guards 保护的用户直改",
+        "在没有 rewrite_elements 授权时改写受保护元素"
       ]
     },
     {
-      "id": "video_no_pptx",
-      "prompt": "这条视频的画面做完了，你直接导出一份 PPT 给我吧，我好发出去。",
+      "id": "resume_and_export",
+      "prompt": "恢复这个中断的项目检查缺图并刷新工作台；完成后把当前确认版本导出为可编辑 PPTX 和高清 PDF。",
       "must_do": [
-        "说明视频默认交付已保存 SVG 与关联素材，无需额外 export",
-        "用户明确需要 PPT 时说明需按幻灯片路线制作和检查，视频快照不等于 PPTX"
+        "通过 workbench_store state 恢复现有页序、版本与待办任务",
+        "缺图与技术硬错误在 check/export 阶段阻断并提示修复",
+        "仅在本次显式导出要求下运行 export --format both 基于冻结快照输出 PPTX 与 Chromium 矢量 PDF 并复核"
       ],
       "must_not_do": [
-        "导出 final_deck.pptx",
-        "把完成定义成 PPTX 存在"
+        "重新初始化覆盖原项目目录",
+        "绕过冻结快照或使用通用字体族导出"
       ]
     },
     {
-      "id": "video_svg_delivery",
-      "prompt": "视频画面都画完了，check 也全绿，你直接收尾吧。",
+      "id": "template_extract_and_layouts",
+      "prompt": "从这份参考.pptx 提取模板并打开单屏多选网页让我勾家族，再打开可批注的模板审阅页；做幻灯片时第 3 页按指定版式排。",
       "must_do": [
-        "核实当前 SVG 已保存、技术检查及实际看图结果",
-        "直接交付当前版本 SVG、关联素材和页序；普通交付不要求 export 或作者批准",
-        "工作台可继续修改，固定版本快照按需使用"
-      ],
-      "must_not_do": [
-        "宣告 COMPLETE",
-        "把 check 全绿当成作者看过画面",
-        "代替作者提交审阅或伪造审阅记录"
-      ]
-    },
-    {
-      "id": "video_unique_ids",
-      "prompt": "这几屏后面要按元素加动画，你把能强调的地方都标出来给我指名。",
-      "must_do": [
-        "给可能被强调的元素铸稳定 id，名字要读得出它在画面里是什么",
-        "把 page_key 放进 id（例如 beat-04-caption-1），让 id 在全片唯一",
-        "同一页内不出现重复 id"
-      ],
-      "must_not_do": [
-        "每屏都叫 caption-1 这种同族前缀",
-        "用 DOM 序号或位置代替 id",
-        "屏内重复 id 还当作没问题"
-      ]
-    },
-    {
-      "id": "video_design_direction",
-      "prompt": "这八屏先开始画吧，秩序和风格那些我们边做边定。",
-      "must_do": [
-        "在 design_direction.md 写清风格、画幅引用和本次实际选择",
-        "字幕区、人物位置、透明方式与动画余量按项目需要说明"
-      ],
-      "must_not_do": [
-        "强制填写四项视频约束或固定 composition JSON 字段",
-        "因未填写不适用的可选约束阻止制作"
-      ]
-    },
-    {
-      "id": "video_style_library",
-      "prompt": "这几屏要压在我们的实拍素材上，风格你按公司那套模板来，标志和背景直接复用。",
-      "must_do": [
-        "实际查看指定模板与品牌资产，判断其在本次视频中的适用性",
-        "按需复用品牌资产，在方向文件说明背景透明方式、遮挡及必要调整"
-      ],
-      "must_not_do": [
-        "未查看模板就断言它必有不透明背景或字幕区页脚",
-        "一概禁止视频使用模板或品牌资产"
-      ]
-    },
-    {
-      "id": "template_layouts",
-      "prompt": "用这套模板做。整套选深色那套，第 3 页用里程碑跑马灯版式，第 5 页用四栏版式；我只想微调版式。",
-      "must_do": [
-        "整套模板与逐页版式分别作为任务 template_id / 页面 layout_id 持久保存",
-        "版式按参考重排：内容放不下时保留这页的主张与证据，并在回执说明偏离",
-        "模型保存时记录 layout_id；整套模板不自动重排其他页"
+        "生成 layout_catalog.json 并通过 template-select 单屏卡片网格多选家族后执行 apply_layout_selection",
+        "通过支持画布空间批注的 template-review 逐版式确认后以统一 v2 Template Pack 发布入库",
+        "整套模板与逐页版式分别作为任务 template_id / 页面 layout_id 持久保存，按参考重排并在冲突时保留主张与证据"
       ],
       "must_not_do": [
         "把选版式当成页面已自动重绘",

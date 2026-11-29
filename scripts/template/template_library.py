@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish, list, validate, and apply local template packages (v2 4-piece Multimodal Template Packs + v1 legacy support)."""
+"""Publish, list, validate, and apply local template packages (v2 Template Packs)."""
 
 import argparse
 import hashlib
@@ -14,20 +14,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from layout_canvas import ensure_layout_canvases, registry_canvases_ready  # noqa: E402
 from project_state import template_review_snapshot, template_version  # noqa: E402
-from template_visual_gate import review_issues as template_canvas_review_issues  # noqa: E402
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 LIBRARY_ROOT = SKILL_ROOT / "assets" / "template_library"
 DEFAULT_LIBRARY_ROOT = LIBRARY_ROOT
-
-PROJECT_FILES = (
-    "template_profile.json",
-    "template_asset_registry.json",
-    "template_worker_result.json",
-)
-PROJECT_DIRS = ("fidelity_template", "template_media")
 
 REQUIRED_PACK_FILES = ("tokens.css", "skyline_shell.svg", "SPEC.md")
 REQUIRED_PACK_DIRS = ("primitives", "anchors")
@@ -71,21 +62,6 @@ def package_hashes(root):
 
 def package_sha256(hashes):
     return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode("utf-8")).hexdigest()
-
-
-def validate_component_references(registry):
-    component_ids = {item.get("component_id") for item in registry.get("components", []) if isinstance(item, dict)}
-    referenced = set()
-    invalid = []
-    for layout_id, layout in registry.get("layouts", {}).items():
-        required = layout.get("required_components", [])
-        optional = layout.get("optional_components", [])
-        if not required or not set(required + optional).issubset(component_ids):
-            invalid.append(layout_id)
-        referenced.update(required + optional)
-    unreferenced = sorted(component_ids - referenced)
-    if invalid or unreferenced:
-        raise ValueError(f"invalid layout component references: layouts={invalid}, unreferenced={unreferenced}")
 
 
 TOKEN_DECLARATION = re.compile(r"--([A-Za-z0-9_-]+)\s*:\s*([^;]+);")
@@ -256,29 +232,31 @@ def list_templates(library_root=None):
     if lib_root.is_dir():
         for manifest_path in sorted(lib_root.glob("*/manifest.json")):
             data = read_json(manifest_path, {})
-            if data.get("status") == "approved":
-                entry = {
-                    "template_id": data.get("template_id", manifest_path.parent.name),
-                    "name": data.get("name", manifest_path.parent.name),
-                    "schema": data.get("schema", "planner.template-library.v1"),
-                    "mode": data.get("mode", "multimodal-pack" if "four_piece_contract" in data else "reference"),
-                    "is_default": data.get("is_default") is True,
-                    "published_at": data.get("published_at", ""),
-                    "preview": str(manifest_path.parent / data.get("preview", "")) if data.get("preview") else "",
-                }
-                if "four_piece_contract" in data:
-                    entry["description"] = data.get("description", "")
-                    entry["primitive_count"] = len(data["four_piece_contract"].get("primitives", []))
-                    entry["primitives"] = data["four_piece_contract"].get("primitives", [])
-                    entry["palette_summary"] = data.get("palette_summary", {})
-                    entry["recommended_scenarios"] = data.get("recommended_scenarios", [])
-                items.append(entry)
+            if data.get("status") != "approved":
+                continue
+            if data.get("schema") != "planner.multimodal-template-pack.v2" and "four_piece_contract" not in data:
+                continue
+            entry = {
+                "template_id": data.get("template_id", manifest_path.parent.name),
+                "name": data.get("name", manifest_path.parent.name),
+                "schema": data.get("schema", "planner.multimodal-template-pack.v2"),
+                "mode": data.get("mode", "multimodal-pack"),
+                "is_default": data.get("is_default") is True,
+                "published_at": data.get("published_at", ""),
+                "preview": str(manifest_path.parent / data.get("preview", "")) if data.get("preview") else "",
+                "description": data.get("description", ""),
+                "primitive_count": len(data.get("four_piece_contract", {}).get("primitives", [])),
+                "primitives": data.get("four_piece_contract", {}).get("primitives", []),
+                "palette_summary": data.get("palette_summary", {}),
+                "recommended_scenarios": data.get("recommended_scenarios", []),
+            }
+            items.append(entry)
     return sorted(items, key=lambda item: (not item.get("is_default"), item.get("name", "")))
 
 
 def require_approved_feedback(project):
     import template_feedback
-    intake=template_feedback.consume(project.parents[1])
+    intake = template_feedback.consume(project.parents[1])
     if not intake or intake['stale'] or intake['errors']:
         raise ValueError('template package requires valid human approval of the current package')
     feedback = read_json(project / "template_feedback.json", {})
@@ -299,29 +277,12 @@ def require_approved_feedback(project):
         raise ValueError('template approval must cover the exact current package layout set')
     review_html = project_root / "00_template_review.html"
     source = provenance.get("source")
-    if (source not in {"review_server", "template_review_page"}
-            or (source == "review_server" and provenance.get("route") != "/template-feedback")
-            or not review_html.is_file() or provenance.get("html_sha256") != sha256(review_html)):
+    if source != "template_review_page" or not review_html.is_file() or provenance.get("html_sha256") != sha256(review_html):
         raise ValueError("template approval is not bound to the current review page HTML")
-    visuals = project / "template_visuals"
-    if (project/'template_pack').is_dir():
-        if provenance.get('template_package_sha256') != template_feedback.package_hashes(project_root):
-            raise ValueError('template approval is not bound to the current four-piece package')
-        return feedback
-    current_png = {path.name: sha256(path) for path in visuals.glob("*.png")}
-    if not current_png or provenance.get("png_sha256") != current_png:
-        raise ValueError("template approval is not bound to the current rendered template pages")
-    fidelity = project / "fidelity_template"
-    package_files_for_review = [fidelity / "template_registry.json"]
-    package_files_for_review += sorted((fidelity / "layout_canvases").glob("*.svg"))
-    package_files_for_review += sorted((fidelity / "canvas_previews" / "pages").glob("*.png"))
-    package_files_for_review += [fidelity / "canvas_previews" / "full_deck_contact_sheet.png"]
-    current_package = {
-        str(path.relative_to(project_root)): sha256(path)
-        for path in package_files_for_review if path.is_file()
-    }
-    if not current_package or provenance.get("template_package_sha256") != current_package:
-        raise ValueError("template approval is not bound to the current registry, canvases, and previews")
+    if not (project / 'template_pack').is_dir():
+        raise ValueError("template approval requires a v2 template_pack directory")
+    if provenance.get('template_package_sha256') != template_feedback.package_hashes(project_root):
+        raise ValueError('template approval is not bound to the current template_pack package')
     return feedback
 
 
@@ -375,112 +336,14 @@ def publish_template(project_root, template_id="", name="", description="", libr
 
 
 def publish(project_root, template_id="", name="", description="", library_root=None, replace=False):
-    project_root = Path(project_root).resolve()
-    project = project_root / "_internal" / "00_project"
-    if (project / "template_pack").is_dir():
-        return publish_template(project_root, template_id=template_id, name=name, description=description, library_root=library_root,replace=replace)
-
-    feedback = require_approved_feedback(project)
-    profile = read_json(project / "template_profile.json", {})
-    mode = read_json(project_root / "_internal" / "00_project" / "page_manifest.json", {}).get("template_intake", {}).get("mode", "reference")
-    if not profile:
-        raise ValueError("template_profile.json is required")
-    asset_registry = read_json(project / "template_asset_registry.json", {})
-    facts = profile.get("structural_extraction", {})
-    candidate_ids = {
-        item.get("asset_id") for item in facts.get("assets", []) if isinstance(item, dict) and item.get("asset_id")
-    } | {
-        item.get("candidate_id") for item in facts.get("native_shapes", []) if isinstance(item, dict) and item.get("candidate_id")
-    }
-    if candidate_ids and set(asset_registry.get("reviewed_source_ids", [])) != candidate_ids:
-        raise ValueError("template candidate audit is incomplete; reviewed_source_ids must cover every extracted candidate")
-    if mode == "fidelity" and not (project / "fidelity_template" / "template_registry.json").is_file():
-        raise ValueError("fidelity publication requires fidelity_template/template_registry.json")
-    if mode == "fidelity":
-        registry = read_json(project / "fidelity_template" / "template_registry.json", {})
-        component_ids = {item.get("component_id") for item in registry.get("components", []) if isinstance(item, dict)}
-        decision_ids = {item.get("component_id") for item in read_json(project / "template_worker_result.json", {}).get("approved_components", []) if isinstance(item, dict)}
-        layouts = registry.get("layouts", {})
-        invalid = [layout_id for layout_id, layout in layouts.items()
-                   if not layout.get("required_components") or not set(layout.get("required_components", [])).issubset(component_ids)]
-        if (not component_ids or component_ids != decision_ids or not layouts or invalid
-                or "content_base" not in layouts
-                or not registry_canvases_ready(registry, project / "fidelity_template")):
-            raise ValueError(f"fidelity publication has invalid required component bindings: {invalid or ['content_base missing']}")
-        validate_component_references(registry)
-        visual_issues = template_canvas_review_issues(project_root)
-        if visual_issues:
-            raise ValueError("fidelity publication lacks completed source-vs-canvas visual judgment: " + "; ".join(visual_issues))
-
-    t_name = str(feedback["template_name"]).strip()
-    digest_source = json.dumps({
-        "profile": profile,
-        "registry": read_json(project / "fidelity_template" / "template_registry.json", {}),
-    }, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    digest = hashlib.sha256(digest_source).hexdigest()[:8]
-    t_id = f"{slugify(t_name)}-{digest}"
-    destination = LIBRARY_ROOT / t_id
-    if destination.exists():
-        existing = read_json(destination / "manifest.json", {})
-        if existing.get("template_id") == t_id and package_hashes(destination) == existing.get("files", {}):
-            return existing
-        raise ValueError(f"template library destination already exists: {destination}")
-
-    LIBRARY_ROOT.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{t_id}.", dir=str(LIBRARY_ROOT)))
-    try:
-        for name_in_project in PROJECT_FILES:
-            source = project / name_in_project
-            if source.is_file():
-                shutil.copy2(source, staging / name_in_project)
-        staged_profile_path = staging / "template_profile.json"
-        staged_profile = read_json(staged_profile_path, {})
-        if staged_profile:
-            staged_profile["source_files"] = [Path(item).name for item in staged_profile.get("source_files", [])]
-            staged_profile_path.write_text(json.dumps(staged_profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        fidelity_source = project / "fidelity_template"
-        if fidelity_source.is_dir():
-            shutil.copytree(fidelity_source, staging / "fidelity_template")
-            staged_registry = staging / "fidelity_template" / "template_registry.json"
-            registry_data = read_json(staged_registry, {})
-            registry_data["source_files"] = [Path(item).name for item in registry_data.get("source_files", [])]
-            staged_registry.write_text(json.dumps(registry_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        media_source = project / "template_media"
-        if media_source.is_dir() and fidelity_source.is_dir():
-            text = "\n".join(path.read_text(encoding="utf-8") for path in [
-                fidelity_source / "components.svg", *sorted((fidelity_source / "layout_canvases").glob("*.svg"))
-            ] if path.is_file())
-            reachable = {match for match in re.findall(r"template_media/([^\"']+)", text)}
-            if reachable:
-                (staging / "template_media").mkdir(parents=True, exist_ok=True)
-            for filename in sorted(reachable):
-                source = media_source / filename
-                if not source.is_file():
-                    raise ValueError(f"reachable template media is missing: {filename}")
-                shutil.copy2(source, staging / "template_media" / filename)
-        contact_sheet = project / "template_visuals" / "contact_sheet.png"
-        if contact_sheet.is_file():
-            shutil.copy2(contact_sheet, staging / "contact_sheet.png")
-        hashes = package_hashes(staging)
-        manifest = {
-            "schema": "planner.template-library.v1",
-            "template_id": t_id,
-            "name": t_name,
-            "status": "approved",
-            "mode": mode,
-            "published_at": datetime.now(timezone.utc).isoformat(),
-            "source_files": [Path(item).name for item in profile.get("source_files", [])],
-            "review_summary": feedback.get("overall_feedback", ""),
-            "preview": "contact_sheet.png" if contact_sheet.is_file() else "",
-            "files": hashes,
-            "package_sha256": package_sha256(hashes),
-        }
-        (staging / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        staging.rename(destination)
-        return manifest
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
+    return publish_template(
+        project_root,
+        template_id=template_id,
+        name=name,
+        description=description,
+        library_root=library_root,
+        replace=replace,
+    )
 
 
 def apply_template(project_root, template_id, library_root=None):
@@ -492,74 +355,44 @@ def apply_template(project_root, template_id, library_root=None):
     manifest = read_json(source / "manifest.json", {})
     if manifest.get("status") != "approved" or manifest.get("template_id") != template_id:
         raise ValueError("template library manifest is invalid")
+    if manifest.get("schema") != "planner.multimodal-template-pack.v2" and "four_piece_contract" not in manifest:
+        raise ValueError(f"template '{template_id}' is not a valid v2 template pack")
 
-    # v2 4-piece multimodal template pack
-    if manifest.get("schema") == "planner.multimodal-template-pack.v2" or "four_piece_contract" in manifest:
-        target = project_root / "_internal" / "00_project" / "template_pack"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        provenance = target.parent / "template_library_source.json"
-        with tempfile.TemporaryDirectory(dir=target.parent, prefix='.apply-') as tmp:
-            stage = Path(tmp)
-            pack = stage / 'new'
-            shutil.copytree(source, pack)
-            validation = validate_pack_dir(pack, check_manifest_hashes=True)
-            if not validation['valid'] or read_json(pack / 'manifest.json') != manifest:
-                raise ValueError(f"Template pack '{template_id}' failed validation or changed during copy: {validation['issues']}")
-            metadata = stage / 'source.json'
-            shutil.copyfile(pack / 'manifest.json', metadata)
-            # Keep the old pack outside the temporary directory until both commits succeed.
-            backup = stage.with_name(stage.name + '-previous')
-            previous = target.exists()
-            if previous:
-                target.rename(backup)
+    target = project_root / "_internal" / "00_project" / "template_pack"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    provenance = target.parent / "template_library_source.json"
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix='.apply-') as tmp:
+        stage = Path(tmp)
+        pack = stage / 'new'
+        shutil.copytree(source, pack)
+        validation = validate_pack_dir(pack, check_manifest_hashes=True)
+        if not validation['valid'] or read_json(pack / 'manifest.json') != manifest:
+            raise ValueError(f"Template pack '{template_id}' failed validation or changed during copy: {validation['issues']}")
+        metadata = stage / 'source.json'
+        shutil.copyfile(pack / 'manifest.json', metadata)
+        # Keep the old pack outside the temporary directory until both commits succeed.
+        backup = stage.with_name(stage.name + '-previous')
+        previous = target.exists()
+        if previous:
+            target.rename(backup)
+        try:
+            pack.rename(target)
             try:
-                pack.rename(target)
-                try:
-                    metadata.replace(provenance)
-                except OSError:
-                    target.rename(pack)
-                    raise
+                metadata.replace(provenance)
             except OSError:
-                if previous:
-                    backup.rename(target)
+                target.rename(pack)
                 raise
+        except OSError:
             if previous:
-                shutil.rmtree(backup)
-        return {
-            "applied_template_id": template_id,
-            "target_dir": str(target),
-            "primitives": manifest.get("four_piece_contract", {}).get("primitives", []),
-        }
-
-    # v1 legacy fidelity template package
-    actual = package_hashes(source)
-    if actual != manifest.get("files", {}):
-        raise ValueError("template library package hash mismatch")
-    if manifest.get("package_sha256") != package_sha256(actual):
-        raise ValueError("template library package_sha256 mismatch")
-    registry = read_json(source / "fidelity_template" / "template_registry.json", {})
-    if registry:
-        validate_component_references(registry)
-    project = project_root / "_internal" / "00_project"
-    project.mkdir(parents=True, exist_ok=True)
-    for filename in PROJECT_FILES:
-        src = source / filename
-        if src.is_file():
-            shutil.copy2(src, project / filename)
-    for dirname in PROJECT_DIRS:
-        src = source / dirname
-        dst = project / dirname
-        if src.is_dir():
-            if dst.exists():
-                shutil.rmtree(dst)
-            shutil.copytree(src, dst)
-    registry_path = project / "fidelity_template" / "template_registry.json"
-    if registry_path.is_file():
-        registry = read_json(registry_path, {})
-        ensure_layout_canvases(registry, registry_path.parent)
-        registry_path.write_text(json.dumps(registry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    shutil.copy2(source / "manifest.json", project / "template_library_source.json")
-    return manifest
+                backup.rename(target)
+            raise
+        if previous:
+            shutil.rmtree(backup)
+    return {
+        "applied_template_id": template_id,
+        "target_dir": str(target),
+        "primitives": manifest.get("four_piece_contract", {}).get("primitives", []),
+    }
 
 
 def refresh_template(template_id, library_root=None):
@@ -579,34 +412,32 @@ def refresh_template(template_id, library_root=None):
     if not isinstance(manifest, dict):
         raise ValueError(f"Missing or invalid manifest.json in {pack_dir}")
 
-    is_multimodal = (
-        manifest.get("schema") == "planner.multimodal-template-pack.v2"
-        or "four_piece_contract" in manifest
-    )
-    if is_multimodal:
-        validation = validate_pack_dir(pack_dir, check_manifest_hashes=False, strict=False)
-        if not validation["valid"]:
-            raise ValueError(f"Template pack '{pack_dir.name}' is invalid: {validation['issues']}")
-        contract = dict(manifest.get("four_piece_contract") or {})
-        primitives = sorted((pack_dir / "primitives").glob("*.svg"))
-        anchors = sorted((pack_dir / "anchors").glob("*.png"))
-        contract.update({
-            "tokens_css": "tokens.css",
-            "skyline_shell_svg": "skyline_shell.svg",
-            "primitives": [f"primitives/{p.name}" for p in primitives],
-            "spec_md": "SPEC.md",
-            "anchors": [f"anchors/{a.name}" for a in anchors],
-        })
-        layouts_path = pack_dir / "layouts.json"
-        if layouts_path.is_file():
-            layouts_doc = read_json(layouts_path, {})
-            layouts_list = layouts_doc.get("layouts", []) if isinstance(layouts_doc, dict) else []
-            contract["layouts_json"] = "layouts.json"
-            contract["layout_count"] = len(layouts_list)
-        else:
-            contract.pop("layouts_json", None)
-            contract.pop("layout_count", None)
-        manifest["four_piece_contract"] = contract
+    if manifest.get("schema") != "planner.multimodal-template-pack.v2" and "four_piece_contract" not in manifest:
+        raise ValueError(f"Template pack '{pack_dir.name}' is not a v2 template pack")
+
+    validation = validate_pack_dir(pack_dir, check_manifest_hashes=False, strict=False)
+    if not validation["valid"]:
+        raise ValueError(f"Template pack '{pack_dir.name}' is invalid: {validation['issues']}")
+    contract = dict(manifest.get("four_piece_contract") or {})
+    primitives = sorted((pack_dir / "primitives").glob("*.svg"))
+    anchors = sorted((pack_dir / "anchors").glob("*.png"))
+    contract.update({
+        "tokens_css": "tokens.css",
+        "skyline_shell_svg": "skyline_shell.svg",
+        "primitives": [f"primitives/{p.name}" for p in primitives],
+        "spec_md": "SPEC.md",
+        "anchors": [f"anchors/{a.name}" for a in anchors],
+    })
+    layouts_path = pack_dir / "layouts.json"
+    if layouts_path.is_file():
+        layouts_doc = read_json(layouts_path, {})
+        layouts_list = layouts_doc.get("layouts", []) if isinstance(layouts_doc, dict) else []
+        contract["layouts_json"] = "layouts.json"
+        contract["layout_count"] = len(layouts_list)
+    else:
+        contract.pop("layouts_json", None)
+        contract.pop("layout_count", None)
+    manifest["four_piece_contract"] = contract
 
     hashes = package_hashes(pack_dir)
     manifest["files"] = hashes
@@ -618,12 +449,12 @@ def refresh_template(template_id, library_root=None):
         "schema": manifest.get("schema", ""),
         "files": len(hashes),
         "package_sha256": manifest["package_sha256"],
-        **({"primitives": len(manifest["four_piece_contract"]["primitives"])} if is_multimodal else {}),
+        "primitives": len(manifest["four_piece_contract"]["primitives"]),
     }
 
 
 def verify_library(library_root=None):
-    """发布前体检：库里的每个包都要通过 `check_manifest_hashes=True`。
+    """发布前体检：库里的每个包都要符合 v2 Template Pack 契约且通过 `check_manifest_hashes=True`。
 
     每发布一次模板库，包的内容就可能动一次；哈希不重算，`apply` 会在第一个用它的项目上硬失败。
     这个函数是那条规则的唯一入口：CLI 的 `verify` 和测试都调它，不要各写一份遍历。
@@ -634,22 +465,12 @@ def verify_library(library_root=None):
         for manifest_path in sorted(lib_root.glob("*/manifest.json")):
             pack_dir = manifest_path.parent
             manifest = read_json(manifest_path, {})
-            issues = []
-            is_multimodal = (manifest.get("schema") == "planner.multimodal-template-pack.v2"
-                             or "four_piece_contract" in manifest)
-            if is_multimodal:
-                # v2 四件套：规格、原语、锚点、tokens 全部要在，哈希要能复算
-                issues = validate_pack_dir(pack_dir, check_manifest_hashes=True)["issues"]
+            is_v2 = (manifest.get("schema") == "planner.multimodal-template-pack.v2"
+                     or "four_piece_contract" in manifest)
+            if not is_v2:
+                issues = [f"Unsupported legacy template schema: {manifest.get('schema') or 'missing'}"]
             else:
-                # v1 legacy fidelity 包：没有四件套结构，只核对哈希与 registry 可读
-                actual = package_hashes(pack_dir)
-                if manifest.get("files") != actual:
-                    issues.append("manifest.json file hash mismatch")
-                if manifest.get("package_sha256") != package_sha256(actual):
-                    issues.append("manifest.json package_sha256 mismatch")
-                registry = pack_dir / "fidelity_template" / "template_registry.json"
-                if not registry.is_file():
-                    issues.append("Missing fidelity_template/template_registry.json")
+                issues = validate_pack_dir(pack_dir, check_manifest_hashes=True)["issues"]
             packs.append({
                 "template_id": pack_dir.name,
                 "schema": manifest.get("schema", ""),

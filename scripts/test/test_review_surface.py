@@ -29,7 +29,6 @@ sys.path.insert(0, str(SCRIPTS / 'test'))
 import test_v5 as fixtures  # noqa: E402
 from project_state import REVIEW, read  # noqa: E402
 from ppt_pipeline import make_review  # noqa: E402
-from review_feedback import consume  # noqa: E402
 import workbench_store as store  # noqa: E402
 import review_surface  # noqa: E402
 from lib.planners_modules import resolve_module  # noqa: E402
@@ -172,7 +171,7 @@ class ReviewSurfaceTests(unittest.TestCase):
         行为上的对照在浏览器冒烟里（connect 永不返回 / 旧写法必须红）。
         """
         import re as _re
-        source = (Path(review_surface.__file__).resolve().parent.parent / 'assets/review/review.html').read_text(encoding='utf-8')
+        source = self.entry_file().read_text(encoding='utf-8')
         boot = source[source.index('(async function boot(){'):]
         self.assertLess(boot.index('render()'), boot.index('await'),
                         '渲染必须排在第一个 await 之前（桥是增强，不是氧气）')
@@ -213,11 +212,8 @@ class ReviewSurfaceTests(unittest.TestCase):
         self.assertTrue(result['ok'])
         written = read(self.root / REVIEW / 'feedback.json')
         self.assertEqual(written['pages']['alpha']['feedback'], '标题压到了图')
-        # Legacy write is recovery-only once the workbench store exists.
+        # Store is the single source of truth for workbench edits & tasks.
         store.ensure(self.root)
-        intake = consume(self.root)
-        self.assertEqual(intake['raw_pending'], written)
-        self.assertEqual(intake['svg_edits_applied'], [])
         head = store.state(self.root)
         task = store.commit(self.root, {'op': 'feedback', 'operation_id': 'surface_feedback_01',
             'scope': 'page', 'pages': {'alpha': {
