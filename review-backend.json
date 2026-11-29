@@ -1,0 +1,9 @@
+{
+  "contract": "review-backend/1",
+  "backend_id": "svg-workbench/1",
+  "runner": "python3",
+  "entry": "scripts/workbench_store.py",
+  "args": ["--command-json", "--browser"],
+  "model_only_routes": ["checkout", "resolve", "add_page", "delete_page"],
+  "max_input_bytes": 16777216
+}
