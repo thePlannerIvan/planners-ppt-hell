@@ -53,7 +53,151 @@ def sha256_file(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-_DOC_ANCHOR_RE = re.compile(r"\n?<!--\s*b:[A-Za-z0-9_.-]+\s*-->[ \t]*")
+_DOC_ANCHOR_RE = re.compile(r"<!--\s*(?:b:[A-Za-z0-9_.-]+|p:[A-Za-z0-9_.:/-]+)\s*-->")
+_LEGACY_HASH_ANCHOR_RE = re.compile(r"<!--\s*(?:b:[0-9a-f]{6,12}|p:[A-Za-z0-9_.:/-]+)\s*-->")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+
+
+def _match_fence_open(line):
+    m = _FENCE_OPEN_RE.match(line)
+    if not m:
+        return None
+    marker, info = m.group(1), m.group(2)
+    if marker[0] == "`" and "`" in info:
+        return None
+    return marker[0], len(marker)
+
+
+def _is_fence_close(line, open_fence):
+    m = _FENCE_CLOSE_RE.match(line)
+    if not m:
+        return False
+    marker = m.group(1)
+    return marker[0] == open_fence[0] and len(marker) >= open_fence[1]
+
+
+def _find_inline_code_ranges(line):
+    ranges = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] != "`":
+            i += 1
+            continue
+        open_len = 0
+        while i + open_len < n and line[i + open_len] == "`":
+            open_len += 1
+        j = i + open_len
+        close_start = -1
+        while j < n:
+            if line[j] != "`":
+                j += 1
+                continue
+            run_len = 0
+            while j + run_len < n and line[j + run_len] == "`":
+                run_len += 1
+            if run_len == open_len:
+                close_start = j
+                break
+            j += run_len
+        if close_start != -1:
+            ranges.append((i, close_start + open_len))
+            i = close_start + open_len
+        else:
+            i += open_len
+    return ranges
+
+
+def _strip_line_legacy_anchors(line, anchor_re=_LEGACY_HASH_ANCHOR_RE):
+    ranges = _find_inline_code_ranges(line)
+    matches = [
+        (m.start(), m.end())
+        for m in anchor_re.finditer(line)
+        if not any(m.start() < r_end and m.end() > r_start for r_start, r_end in ranges)
+    ]
+    if not matches:
+        return line, False
+
+    remainder = []
+    cursor = 0
+    for start, end in matches:
+        remainder.append(line[cursor:start])
+        cursor = end
+    remainder.append(line[cursor:])
+    if re.fullmatch(r"[ \t]*", "".join(remainder)):
+        return "", True
+
+    cur = line
+    for start, end in reversed(matches):
+        before = cur[:start]
+        after = cur[end:]
+        if re.fullmatch(r"[ \t]*", after):
+            cur = before.rstrip(" \t")
+        elif re.fullmatch(r"[ \t]*", before):
+            cur = before + after.lstrip(" \t")
+        elif before.endswith((" ", "\t")) and after.startswith((" ", "\t")):
+            cur = before + after.lstrip(" \t")
+        else:
+            cur = before + after
+    return cur, False
+
+
+def _strip_lines_legacy_anchors(lines, anchor_re=_LEGACY_HASH_ANCHOR_RE):
+    out = []
+    open_fence = None
+    for line in lines:
+        if open_fence:
+            out.append(line)
+            if _is_fence_close(line, open_fence):
+                open_fence = None
+            continue
+        fence = _match_fence_open(line)
+        if fence:
+            open_fence = fence
+            out.append(line)
+            continue
+        stripped, only_anchors = _strip_line_legacy_anchors(line, anchor_re)
+        if only_anchors:
+            continue
+        out.append(stripped)
+    return out
+
+
+def _clean_markdown_for_hash(raw_text):
+    """Strip legacy `<!-- b:... -->` / `<!-- p:... -->` anchors outside frontmatter, fences, and inline code."""
+    source = raw_text or ""
+    bom = "\uFEFF" if source.startswith("\uFEFF") else ""
+    text = source[len(bom):]
+    eol = "\r\n" if "\r\n" in text else "\n"
+    had_trailing_nl = text.endswith("\n") or text.endswith("\r")
+    lines = re.split(r"\r?\n", text)
+    if had_trailing_nl and lines and lines[-1] == "":
+        lines.pop()
+
+    out = []
+    idx = 0
+    if lines and lines[0].strip() == "---":
+        front_end = -1
+        for j in range(1, len(lines)):
+            if lines[j].strip() == "---":
+                front_end = j
+                break
+        if front_end != -1:
+            out.extend(lines[:front_end + 1])
+            idx = front_end + 1
+
+    out.extend(_strip_lines_legacy_anchors(lines[idx:], _LEGACY_HASH_ANCHOR_RE))
+    body = eol.join(out)
+    suffix = eol if (had_trailing_nl and out) else ""
+    return f"{bom}{body}{suffix}"
+
+
+def _hash_artifact_bytes(source_path, raw_bytes):
+    if source_path.suffix.lower() in (".md", ".markdown"):
+        cleaned = _clean_markdown_for_hash(raw_bytes.decode("utf-8"))
+        return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+    return hashlib.sha256(raw_bytes).hexdigest()
 
 
 def _parse_frontmatter(raw_text):
@@ -73,35 +217,55 @@ def _parse_frontmatter(raw_text):
     return meta, text[end + 5:]
 
 
-def _split_trailing_sources(page_lines):
-    """Separate trailing contiguous `>` citation blockquotes at page end from section body lines."""
-    end = len(page_lines)
-    while end > 0 and not page_lines[end - 1].strip():
+def _tag_fenced_lines(lines):
+    """Yield (line, in_fence) pairs, marking fence markers and interior lines as in_fence=True."""
+    tagged = []
+    open_fence = None
+    for line in lines:
+        if open_fence:
+            tagged.append((line, True))
+            if _is_fence_close(line, open_fence):
+                open_fence = None
+            continue
+        fence = _match_fence_open(line)
+        if fence:
+            open_fence = fence
+            tagged.append((line, True))
+            continue
+        tagged.append((line, False))
+    return tagged
+
+
+def _split_trailing_sources(tagged_lines):
+    """Separate trailing contiguous `>` citation blockquotes (outside code fences) from section body."""
+    end = len(tagged_lines)
+    while end > 0 and not tagged_lines[end - 1][0].strip():
         end -= 1
     first_quote = end
     idx = end - 1
     saw_quote = False
     while idx >= 0:
-        line = page_lines[idx]
-        if line.lstrip().startswith(">"):
+        line, in_fence = tagged_lines[idx]
+        if not in_fence and line.lstrip().startswith(">"):
             saw_quote = True
             first_quote = idx
             idx -= 1
-        elif not line.strip() and saw_quote:
+        elif not line.strip() and saw_quote and not in_fence:
             idx -= 1
         else:
             break
     if not saw_quote:
-        return page_lines, ""
-    sources = "\n".join(line.strip() for line in page_lines[first_quote:end] if line.strip())
-    return page_lines[:first_quote], sources
+        return tagged_lines, ""
+    sources = "\n".join(line.strip() for line, _ in tagged_lines[first_quote:end] if line.strip())
+    return tagged_lines[:first_quote], sources
 
 
 def _collect_page_assets(raw_segments, asset_by_name):
-    """Find registered asset IDs referenced by Markdown image syntax in page segments."""
+    """Find registered asset IDs referenced by Markdown image syntax (outside code fences) in page segments."""
     found = []
     for seg in raw_segments:
-        for match in IMAGE_RE.finditer(seg):
+        non_fenced = "\n".join(line for line, in_fence in _tag_fenced_lines(seg.splitlines()) if not in_fence)
+        for match in IMAGE_RE.finditer(non_fenced):
             raw_ref = match.group(2).strip()
             ref = raw_ref[1:-1] if raw_ref.startswith("<") and raw_ref.endswith(">") else raw_ref
             if re.match(r"^(?:https?:)?//", ref):
@@ -112,13 +276,20 @@ def _collect_page_assets(raw_segments, asset_by_name):
     return found
 
 
-def parse_bypage_doc(normalized_text, source_manifest, normalized_source_path):
+_ATX_HEADING_RE = re.compile(r"^(#{1,3})[ \t]+(.*)$")
+
+
+def parse_bypage_doc(normalized_text, source_manifest, normalized_source_path, warnings=None):
     """Parse normalized `planners-doc/2` (`doc: by-page`) Markdown into `page_content.json`, or None."""
     meta, body = _parse_frontmatter(normalized_text)
     if not meta or meta.get("contract") != "planners-doc/2" or meta.get("doc") != "by-page":
         return None
 
-    clean_body = _DOC_ANCHOR_RE.sub("", body)
+    def warn(msg):
+        if warnings is not None:
+            warnings.append(msg)
+
+    clean_lines = _strip_lines_legacy_anchors(re.split(r"\r?\n", body), _DOC_ANCHOR_RE)
     asset_by_name = {
         Path(a["normalized_path"]).name: a["asset_id"]
         for a in source_manifest.get("assets", [])
@@ -129,17 +300,33 @@ def parse_bypage_doc(normalized_text, source_manifest, normalized_source_path):
     raw_pages = []
     current_chapter = ""
     current_page = None
+    stray_outside = []
 
-    for line in clean_body.splitlines():
-        if line.startswith("# ") and not line.startswith("##"):
-            current_chapter = line[2:].strip()
+    def flush_stray_outside():
+        if stray_outside:
+            preview = " / ".join(stray_outside)[:120]
+            warn(
+                f"WARNING [bypage_stray_outside_page] chapter {current_chapter or '(none)'}: "
+                f"content outside `##` page ignored: {preview}"
+            )
+            stray_outside.clear()
+
+    for line, in_fence in _tag_fenced_lines(clean_lines):
+        heading = None if in_fence else _ATX_HEADING_RE.match(line)
+        if heading and len(heading.group(1)) == 1:
+            flush_stray_outside()
+            current_chapter = heading.group(2).strip()
             chapters.append(current_chapter)
-        elif line.startswith("## ") and not line.startswith("###"):
+        elif heading and len(heading.group(1)) == 2:
+            flush_stray_outside()
             if current_page is not None:
                 raw_pages.append(current_page)
-            current_page = {"chapter": current_chapter, "title": line[3:].strip(), "lines": []}
+            current_page = {"chapter": current_chapter, "title": heading.group(2).strip(), "lines": []}
         elif current_page is not None:
-            current_page["lines"].append(line)
+            current_page["lines"].append((line, in_fence))
+        elif line.strip():
+            stray_outside.append(line.strip())
+    flush_stray_outside()
     if current_page is not None:
         raw_pages.append(current_page)
 
@@ -151,12 +338,33 @@ def parse_bypage_doc(normalized_text, source_manifest, normalized_source_path):
         body_lines, sources_text = _split_trailing_sources(entry["lines"])
         sections = {"正文": [], "口播": [], "制作": []}
         active_sec = None
-        for line in body_lines:
-            if line.startswith("### "):
-                name = line[4:].strip()
-                active_sec = name if name in sections else None
+        seen_any_h3 = False
+        stray_lead_in = []
+        for line, in_fence in body_lines:
+            heading = None if in_fence else _ATX_HEADING_RE.match(line)
+            if heading and len(heading.group(1)) == 3:
+                seen_any_h3 = True
+                name = heading.group(2).strip()
+                if name in sections:
+                    active_sec = name
+                else:
+                    active_sec = None
+                    warn(
+                        f"WARNING [bypage_non_triad_section] Page {idx} ({entry['title']}): "
+                        f"unrecognized section '### {name}' (only ### 正文, ### 口播, ### 制作 are recognized); "
+                        "section content ignored"
+                    )
             elif active_sec:
                 sections[active_sec].append(line)
+            elif not seen_any_h3 and line.strip():
+                stray_lead_in.append(line.strip())
+
+        if stray_lead_in:
+            preview = " / ".join(stray_lead_in)[:120]
+            warn(
+                f"WARNING [bypage_stray_lead_in] Page {idx} ({entry['title']}): "
+                f"stray lead-in content before ### 正文/口播/制作 ignored: {preview}"
+            )
 
         content_text = "\n".join(sections["正文"]).strip()
         spoken_text = "\n".join(sections["口播"]).strip()
@@ -231,8 +439,18 @@ def validate_sibling_fact_audit(source_path, source_bytes):
     _run_node_validator(gate_cli, [str(audit_path), "--gate"], f"planners-fact-check ({audit_path.name})")
 
     audit = json.loads(audit_path.read_text(encoding="utf-8"))
-    expected_sha = hashlib.sha256(source_bytes).hexdigest()
-    if (audit.get("artifact") or {}).get("sha256") != expected_sha:
+    artifact = audit.get("artifact") or {}
+    recorded_path = artifact.get("path")
+    if recorded_path and (audit_path.parent / recorded_path).resolve() != source_path.resolve():
+        raise ValueError(
+            f"Sibling fact-audit.json binds {recorded_path} instead of current {source_path.name} "
+            "(sha256 mismatch); re-run planners-fact-check before handing off to planners-ppt-hell"
+        )
+    clean_sha = _hash_artifact_bytes(source_path, source_bytes)
+    raw_sha = hashlib.sha256(source_bytes).hexdigest()
+    recorded_sha = artifact.get("sha256")
+    strict_mode = audit.get("contract_version") == "fact-audit/1.1.0"
+    if recorded_sha != clean_sha and not (not strict_mode and recorded_sha == raw_sha):
         raise ValueError(
             f"Sibling fact-audit.json does not bind current {source_path.name} (sha256 mismatch); "
             "re-run planners-fact-check before handing off to planners-ppt-hell"
@@ -266,10 +484,10 @@ def validate_sibling_assets_manifest(source_path):
     if not manifest_path.is_file():
         return {"present": False}
 
-    assets_cli = module_script("planners-review-core", "scripts/validate-doc-assets.mjs")
+    assets_cli = module_script("planners-md", "scripts/planners-md.mjs")
     _run_node_validator(
         assets_cli,
-        [str(source_path), "--manifest", str(manifest_path)],
+        ["validate-assets", str(source_path), "--manifest", str(manifest_path)],
         f"doc-assets/1 ({manifest_path.name})",
     )
     manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -338,10 +556,16 @@ def main():
 
         source_root = staging / INTERNAL_ROOT / "00_project" / "source"
         upstream_binding = None
+        bypage_warnings = []
         try:
             source_manifest = prepare_source_material(staging, source, source_root)
             normalized_text = (staging / source_manifest["normalized_source"]).read_text(encoding="utf-8")
-            parsed_bypage = parse_bypage_doc(normalized_text, source_manifest, source_manifest["normalized_source"])
+            parsed_bypage = parse_bypage_doc(
+                normalized_text,
+                source_manifest,
+                source_manifest["normalized_source"],
+                warnings=bypage_warnings,
+            )
             if parsed_bypage is not None:
                 source_bytes = source.read_bytes()
                 audit_info = validate_sibling_fact_audit(source, source_bytes)
@@ -355,6 +579,8 @@ def main():
                     "fact_audit": audit_info,
                     "assets_manifest": assets_info,
                 }
+                if bypage_warnings:
+                    upstream_binding["parse_warnings"] = bypage_warnings
             else:
                 page_content = {
                     "project": "",
@@ -363,7 +589,12 @@ def main():
                     "pages": [],
                 }
         except (OSError, UnicodeError, ValueError) as exc:
+            for msg in bypage_warnings:
+                print(msg, file=sys.stderr)
             parser.error(str(exc))
+
+        for msg in bypage_warnings:
+            print(msg, file=sys.stderr)
 
         (staging / INTERNAL_ROOT / "01_content" / "page_content.json").write_text(
             json.dumps(page_content, ensure_ascii=False, indent=2),

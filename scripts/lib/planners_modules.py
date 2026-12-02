@@ -129,7 +129,7 @@ def module_script(name, rel_path):
 if __name__ == '__main__':
     import sys
     if '--check' in sys.argv:
-        for module in ('planners-review-core', 'planners-source-index', 'planners-fact-check'):
+        for module in ('planners-review-core', 'planners-md', 'planners-fact-check'):
             try:
                 print('✓ ' + module + ' → ' + str(resolve_module(module)))
             except ValueError as error:
